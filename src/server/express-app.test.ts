@@ -105,7 +105,12 @@ vi.mock('../utils/auth.js', () => ({
 }));
 
 // Import after mocks
-import { ExpressApp, parseTrustProxy, isClaudeAuthRequired } from './express-app.js';
+import {
+  ExpressApp,
+  parseTrustProxy,
+  isClaudeAuthRequired,
+  packageVersion,
+} from './express-app.js';
 import type { McpNodeRedServer } from './mcp-server.js';
 
 describe('ExpressApp', () => {
@@ -241,7 +246,7 @@ describe('ExpressApp', () => {
 
         expect(res.status).toBe(200);
         expect(res.body).toHaveProperty('name', 'nodered-mcp-server');
-        expect(res.body).toHaveProperty('version', '1.0.0');
+        expect(res.body).toHaveProperty('version', packageVersion);
         expect(res.body).toHaveProperty('protocolVersion', '2025-03-26');
         expect(res.body).toHaveProperty('capabilities');
         expect(res.body).toHaveProperty('endpoints');
@@ -263,7 +268,7 @@ describe('ExpressApp', () => {
         expect(res.status).toBe(200);
         expect(res.body.success).toBe(true);
         expect(res.body.data).toHaveProperty('name', 'MCP Node-RED Server');
-        expect(res.body.data).toHaveProperty('version', '1.0.0');
+        expect(res.body.data).toHaveProperty('version', packageVersion);
         expect(res.body.data.capabilities).toHaveProperty('tools', true);
         expect(res.body.data.capabilities).toHaveProperty('sse', true);
       });
