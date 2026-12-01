@@ -33,7 +33,7 @@ import { SSEHandler } from './sse-handler.js';
 // (`/.well-known/mcp.json`, `/api/info`) already hardcode their own stale
 // copies of this value rather than importing package.json — kept consistent
 // with that existing pattern rather than introducing a new import mechanism.
-const packageVersion = '2.0.0';
+export const packageVersion = '2.0.0';
 
 /**
  * Value accepted by Express's `trust proxy` setting.
@@ -364,7 +364,7 @@ export class ExpressApp {
         // Send server info as first event
         const info = {
           name: 'nodered-mcp-server',
-          version: '1.0.0',
+          version: packageVersion,
           protocolVersion: '2025-03-26',
         };
         res.write(`data: ${JSON.stringify(info)}\n\n`);
@@ -373,7 +373,7 @@ export class ExpressApp {
         const baseUrl = process.env.PUBLIC_URL || `http://${this.config.host}:${this.config.port}`;
         res.json({
           name: 'nodered-mcp-server',
-          version: '1.0.0',
+          version: packageVersion,
           protocolVersion: '2025-03-26',
           endpoint: `${baseUrl}/mcp`,
           transport: 'streamable-http',
@@ -486,7 +486,7 @@ export class ExpressApp {
               result = {
                 protocolVersion: '2025-03-26',
                 capabilities: { tools: {}, resources: {}, prompts: {}, logging: {} },
-                serverInfo: { name: 'nodered-mcp-server', version: '1.0.0' },
+                serverInfo: { name: 'nodered-mcp-server', version: packageVersion },
               };
               break;
 
@@ -589,7 +589,7 @@ export class ExpressApp {
     this.app.get('/.well-known/mcp.json', (req: Request, res: Response) => {
       res.json({
         name: 'nodered-mcp-server',
-        version: '1.0.0',
+        version: packageVersion,
         description:
           'Model Context Protocol server for Node-RED integration with real-time SSE support',
         protocolVersion: '2025-03-26',
@@ -680,7 +680,7 @@ export class ExpressApp {
               },
               serverInfo: {
                 name: 'nodered-mcp-server',
-                version: '1.0.0',
+                version: packageVersion,
               },
               tools: tools.tools || [],
               resources: resources.resources || [],
@@ -710,7 +710,7 @@ export class ExpressApp {
         success: true,
         data: {
           name: 'MCP Node-RED Server',
-          version: '1.0.0',
+          version: packageVersion,
           description: 'Model Context Protocol server for Node-RED integration',
           capabilities: {
             tools: true,
@@ -762,7 +762,7 @@ export class ExpressApp {
             method: 'server/info',
             params: {
               name: 'nodered-mcp-server',
-              version: '1.0.0',
+              version: packageVersion,
               protocolVersion: '2025-03-26',
               capabilities: {
                 tools: {},
@@ -885,7 +885,7 @@ export class ExpressApp {
                 },
                 serverInfo: {
                   name: 'nodered-mcp-server',
-                  version: '1.0.0',
+                  version: packageVersion,
                 },
               };
               break;
@@ -982,7 +982,7 @@ export class ExpressApp {
                 },
                 serverInfo: {
                   name: 'nodered-mcp-server',
-                  version: '1.0.0',
+                  version: packageVersion,
                 },
               };
               break;
@@ -1310,7 +1310,7 @@ export class ExpressApp {
 
         const serverInfo = {
           name: 'nodered-mcp-server',
-          version: '1.0.0',
+          version: packageVersion,
           description: 'Node-RED MCP Server for flow and node management',
           protocolVersion: '2025-03-26',
           capabilities: {
@@ -1335,7 +1335,7 @@ export class ExpressApp {
           },
           server: {
             vendor: 'nodered-mcp-sse',
-            version: '1.0.0',
+            version: packageVersion,
             features: ['tools', 'resources', 'prompts', 'logging', 'streaming'],
           },
         };
@@ -1360,7 +1360,7 @@ export class ExpressApp {
             },
             serverInfo: {
               name: 'nodered-mcp-server',
-              version: '1.0.0',
+              version: packageVersion,
               description: 'Node-RED MCP Server for flow and node management',
             },
           },
