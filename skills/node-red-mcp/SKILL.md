@@ -32,8 +32,8 @@ A failed call does not throw: always read `success`. The exceptions are
 | --------------------------------------- | -------------------------------------------------------------------- |
 | List flows, find one by name            | `get_flows` with `labelContains` (summary only: id, label, disabled) |
 | Read one flow's nodes                   | `get_flow` with `flowId`                                             |
-| Find nodes by type, name or property    | `search_flows` (see Known issues)                                    |
-| Find flows by topic in natural language | `semantic_search_flows` (BM25 keyword ranking, see Known issues)     |
+| Find nodes by type, name or property    | `search_flows`                                                       |
+| Find flows by topic in natural language | `semantic_search_flows` (BM25 unless `EMBEDDING_API_URL` is set)     |
 | Change a flow                           | `get_flow`, edit, `update_flow` with `validate: true`                |
 | Safely replace a flow tab               | `get_flow`, then `deploy_flow` with its `rev`                        |
 | Add or update nodes                     | `get_flows`, then `deploy_nodes` with its `rev`                      |
@@ -133,17 +133,11 @@ the human. Only after their yes, call it again with `dryRun: false` and
 - In read-only mode (`MCP_READ_ONLY=true`) the write tools are absent from the
   tool list. Do not try to work around that; tell the human.
 
-## Known issues (v2.0.0)
+## Known issues
 
 Checked against Node-RED 4.1 and 5.0. Re-test after upgrading the server; remove
 an entry once it is fixed.
 
-- `search_flows` returns no matches and `semantic_search_flows` returns no
-  node-level hits, because `/flows` is a flat list. Workaround: `get_flows` with
-  `labelContains`, then `get_flow` on each candidate and search its nodes
-  yourself.
-- `get_flows` summaries carry no `nodeCount`, so `sortBy: "nodeCount"` has no
-  effect.
 - `get_installed_modules` fails with "returned HTML instead of JSON". Use
   `get_runtime_info`, whose `modules` field lists installed modules.
 - `semantic_search_flows` only matches ASCII words. For labels in other
