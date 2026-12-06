@@ -30,6 +30,23 @@ import { handleNodeRedError, NodeRedError } from '../utils/error-handling.js';
 import { CircuitBreaker, retryWithCircuitBreaker, type RetryOptions } from '../utils/retry.js';
 import { describeErrorForLog } from '../utils/safe-log.js';
 
+/** Node-RED's POST /nodes expects name and version as separate fields. */
+function installRequestBody(
+  moduleName: string,
+  version?: string
+): { module: string; version?: string } {
+  return version ? { module: moduleName, version } : { module: moduleName };
+}
+
+function describeInstallError(error: unknown): string {
+  const data = (error as { response?: { data?: { code?: string; message?: string } } })?.response
+    ?.data;
+  if (data?.message) {
+    return data.code ? `${data.code}: ${data.message}` : data.message;
+  }
+  return error instanceof Error ? error.message : 'Unknown error';
+}
+
 export interface NodeRedAPIConfig {
   baseURL: string;
   timeout: number;
@@ -1362,8 +1379,7 @@ export class NodeRedAPIClient {
       throw new Error(`Invalid module version: ${version}`);
     }
     try {
-      const body = version ? `${moduleName}@${version}` : moduleName;
-      await this.client.post('/nodes', { module: body });
+      await this.client.post('/nodes', installRequestBody(moduleName, version));
     } catch (error) {
       handleNodeRedError(error, `installNodeModule(${moduleName})`);
     }
@@ -1684,9 +1700,7 @@ export class NodeRedAPIClient {
     try {
       const moduleToInstall = version ? `${moduleName}@${version}` : moduleName;
 
-      const response = await this.client.post('/nodes', {
-        module: moduleToInstall,
-      });
+      await this.client.post('/nodes', installRequestBody(moduleName, version));
 
       return {
         success: true,
@@ -1695,7 +1709,7 @@ export class NodeRedAPIClient {
         message: `Module ${moduleToInstall} installed successfully`,
       };
     } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+      const errorMessage = describeInstallError(error);
       return {
         success: false,
         module: moduleName,
