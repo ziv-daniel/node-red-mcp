@@ -27,6 +27,8 @@ import {
   getNodeRedAuthScope,
 } from '../utils/auth.js';
 import { handleNodeRedError, NodeRedError } from '../utils/error-handling.js';
+import { CircuitBreaker, retryWithCircuitBreaker, type RetryOptions } from '../utils/retry.js';
+import { describeErrorForLog } from '../utils/safe-log.js';
 
 /** Node-RED's POST /nodes expects name and version as separate fields. */
 function installRequestBody(
@@ -44,8 +46,6 @@ function describeInstallError(error: unknown): string {
   }
   return error instanceof Error ? error.message : 'Unknown error';
 }
-import { CircuitBreaker, retryWithCircuitBreaker, type RetryOptions } from '../utils/retry.js';
-import { describeErrorForLog } from '../utils/safe-log.js';
 
 export interface NodeRedAPIConfig {
   baseURL: string;
