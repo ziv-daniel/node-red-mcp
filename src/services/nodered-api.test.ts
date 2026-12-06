@@ -1240,7 +1240,8 @@ describe('NodeRedAPIClient', () => {
         await client.installNodeModule('node-red-contrib-test', '1.0.0');
 
         expect(mockAxiosInstance.post).toHaveBeenCalledWith('/nodes', {
-          module: 'node-red-contrib-test@1.0.0',
+          module: 'node-red-contrib-test',
+          version: '1.0.0',
         });
       });
     });
@@ -1340,6 +1341,26 @@ describe('NodeRedAPIClient', () => {
 
         expect(result.success).toBe(true);
         expect(result.version).toBe('1.0.0');
+        expect(mockAxiosInstance.post).toHaveBeenCalledWith('/nodes', {
+          module: 'node-red-contrib-test',
+          version: '1.0.0',
+        });
+      });
+
+      it('should surface the Node-RED error code and message on failure', async () => {
+        mockAxiosInstance.post.mockRejectedValueOnce(
+          Object.assign(new Error('Request failed with status code 400'), {
+            response: {
+              status: 400,
+              data: { code: 'module_already_loaded', message: 'Module already loaded' },
+            },
+          })
+        );
+
+        const result = await client.installModule('node-red-contrib-test');
+
+        expect(result.success).toBe(false);
+        expect(result.message).toContain('module_already_loaded: Module already loaded');
       });
 
       it('should handle installation failure', async () => {
