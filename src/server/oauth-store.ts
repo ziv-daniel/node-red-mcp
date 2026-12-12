@@ -31,6 +31,12 @@ export interface OAuthState {
 }
 
 const FILE_VERSION = 1;
+
+const STORE_WARNINGS = {
+  no_key: '[oauth-store] JWT_SECRET is not set; sign-ins are kept in memory only',
+  write_failed:
+    '[oauth-store] could not write the sign-in store file (check OAUTH_STORE_FILE and its folder permissions); sign-ins are kept in memory only',
+} as const;
 const KEY_SALT = 'node-red-mcp/oauth-store/v1';
 
 function isTestRun(): boolean {
@@ -68,15 +74,16 @@ export class OAuthStateFile {
     return this.key !== null;
   }
 
-  private warn(message: string): void {
+  /** Fixed messages only, so nothing from the stored state can reach the log. */
+  private warn(kind: 'no_key' | 'write_failed'): void {
     if (this.warned) return;
     this.warned = true;
-    console.warn(`[oauth-store] ${message}; sign-ins are kept in memory only`);
+    console.warn(STORE_WARNINGS[kind]);
   }
 
   load(): OAuthState | null {
     if (!this.key) {
-      this.warn('JWT_SECRET is not set');
+      this.warn('no_key');
       return null;
     }
     if (!existsSync(this.file)) return null;
@@ -120,7 +127,7 @@ export class OAuthStateFile {
       renameSync(tmp, this.file);
     } catch {
       // No error details: they could echo part of what was being written.
-      this.warn(`could not write ${this.file}`);
+      this.warn('write_failed');
     }
   }
 }
