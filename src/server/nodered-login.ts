@@ -23,6 +23,8 @@ import axios, { type AxiosInstance } from 'axios';
 import type { NodeRedCredentials } from '../types/oauth.js';
 import { getTlsRejectUnauthorized } from '../utils/auth.js';
 
+import { API_TOKEN_USER_ID } from './signin-allowlist.js';
+
 export interface NodeRedLoginInput {
   username?: string | undefined;
   password?: string | undefined;
@@ -82,7 +84,7 @@ async function tryBearer(http: AxiosInstance, baseUrl: string, token: string): A
   return {
     ok: true,
     credentials: { url: baseUrl, authType: 'bearer', token },
-    userId: 'api-token',
+    userId: API_TOKEN_USER_ID,
   };
 }
 

@@ -21,6 +21,7 @@ import { auditLog, auditOrigin } from '../utils/audit-log.js';
 
 import { nodeRedAuth, type NodeRedLoginFailure } from './nodered-login.js';
 import { OAuthStateFile, resolveStoreFile, type StoredCredential } from './oauth-store.js';
+import { isSignInAllowed } from './signin-allowlist.js';
 
 const TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour
 const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
@@ -334,6 +335,7 @@ export class OAuthServer {
     if (
       Date.now() > entry.expiresAt ||
       !entry.credentialId ||
+      !isSignInAllowed(entry.userId) ||
       !this.retrieveCredentials(entry.credentialId)
     ) {
       this.tokens.delete(token);
@@ -366,6 +368,7 @@ export class OAuthServer {
     this.persist();
     if (!entry) return null;
     if (Date.now() > entry.expiresAt) return null;
+    if (!isSignInAllowed(entry.userId)) return null;
     if (!entry.credentialId || !this.retrieveCredentials(entry.credentialId)) return null;
     this.extendCredentials(entry.credentialId);
     return entry;
@@ -814,6 +817,13 @@ export class OAuthServer {
         auditAuthorize('failure', login.reason);
         const [message, status] = messages[login.reason];
         sendError(message, status);
+        return;
+      }
+
+      if (!isSignInAllowed(login.userId)) {
+        this.recordFailedAttempt(clientIp);
+        auditAuthorize('failure', 'user_not_allowed', { user_id: login.userId });
+        sendError('המשתמש הזה לא מורשה להתחבר לשרת הזה', 403);
         return;
       }
 
