@@ -246,6 +246,30 @@ export class ExpressApp {
   }
 
   /**
+   * The Node-RED login of the request's OAuth sign-in, or undefined when the
+   * request isn't an OAuth sign-in (API key, Basic or JWT callers use the
+   * server's configured Node-RED credentials). An OAuth token whose login
+   * can't be found is refused rather than falling back.
+   */
+  private oauthNodeRedCredentials(
+    req: Request
+  ): Parameters<McpNodeRedServer['callToolPublic']>[2] | undefined {
+    const auth = req.headers.authorization;
+    if (!auth?.startsWith('Bearer ')) return undefined;
+    const tokenData = this.oauthServer.validateToken(auth.slice(7));
+    if (!tokenData) return undefined;
+    const credentials = tokenData.credentialId
+      ? this.oauthServer.getNodeRedCredentials(tokenData.credentialId)
+      : null;
+    if (!credentials) {
+      const error = new Error('This sign-in has no Node-RED login; sign in again');
+      error.name = 'MissingNodeRedLogin';
+      throw error;
+    }
+    return credentials;
+  }
+
+  /**
    * Run an MCP tool and write one audit event with its outcome. Tool
    * arguments and results are never logged.
    */
@@ -258,7 +282,10 @@ export class ExpressApp {
     const started = Date.now();
     const identity = this.auditIdentity(req);
     try {
-      const result: unknown = await this.mcpServer.callToolPublic(name, args, nodeRedCredentials);
+      // A Claude.ai (OAuth) sign-in always runs tools with its own Node-RED
+      // login, on every endpoint, never with the server's own credentials.
+      const credentials = nodeRedCredentials ?? this.oauthNodeRedCredentials(req);
+      const result: unknown = await this.mcpServer.callToolPublic(name, args, credentials);
       const isError =
         typeof result === 'object' &&
         result !== null &&

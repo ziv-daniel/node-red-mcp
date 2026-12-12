@@ -1079,6 +1079,25 @@ describe('Node-RED login sign-in', () => {
     expect(res.body.redirect_to).toBeUndefined();
   });
 
+  it('runs tools with the sign-in login on /messages and /api/events too', async () => {
+    const accessToken = await getAccessToken(NR_LOGIN);
+    for (const path of ['/messages', '/api/events']) {
+      mockMcpServer.callToolPublic.mockClear();
+      const res = await request(app)
+        .post(path)
+        .set('Authorization', `Bearer ${accessToken}`)
+        .set('Content-Type', 'application/json')
+        .send({
+          jsonrpc: '2.0',
+          method: 'tools/call',
+          params: { name: 'get_flows', arguments: {} },
+          id: 9,
+        });
+      expect(res.status).toBe(200);
+      expect(mockMcpServer.callToolPublic).toHaveBeenCalledWith('get_flows', {}, NR_CREDENTIALS);
+    }
+  });
+
   it('refuses an OAuth token that carries no Node-RED login', async () => {
     const internal = expressApp.oauthServer;
     const token = internal.createAccessToken({
