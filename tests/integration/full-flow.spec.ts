@@ -26,6 +26,29 @@ vi.mock('../../src/services/nodered-event-listener.js', () => ({
   })),
 }));
 
+// The sign-in page checks the login against Node-RED; accept one fixed test login.
+const TEST_LOGIN = { noderedUsername: 'integration-user', noderedPassword: 'integration-password' };
+
+vi.mock('../../src/server/nodered-login.js', () => ({
+  configuredNodeRedUrl: () => 'http://nodered.test:1880',
+  nodeRedAuth: {
+    login: vi.fn(async (input: { username?: string; password?: string }) =>
+      input.username === 'integration-user' && input.password === 'integration-password'
+        ? {
+            ok: true,
+            credentials: {
+              url: 'http://nodered.test:1880',
+              authType: 'basic',
+              username: input.username,
+              password: input.password,
+            },
+            userId: input.username,
+          }
+        : { ok: false, reason: 'invalid_credentials' }
+    ),
+  },
+}));
+
 // ── Build minimal app ─────────────────────────────────────────────────────────
 
 import express from 'express';
@@ -122,8 +145,6 @@ describe('Full Claude.ai connection flow', () => {
   beforeAll(async () => {
     // Skip Node-RED credential validation in integration tests (no real Node-RED)
     process.env.NODERED_SKIP_CREDENTIAL_VALIDATION = 'true';
-    // The sign-in page only issues codes to the owner; the mock client sends this secret
-    process.env.OAUTH_OWNER_SECRET = 'integration-owner-secret-0123456789';
 
     const oauthServer = new OAuthServer();
     const sessionManager = new SessionManager();
@@ -149,7 +170,7 @@ describe('Full Claude.ai connection flow', () => {
   });
 
   it('MockClaudeClient completes full OAuth + MCP flow', async () => {
-    const client = new MockClaudeClient({ baseUrl });
+    const client = new MockClaudeClient({ baseUrl, ...TEST_LOGIN });
     const result = await client.connect();
 
     expect(result.errors).toEqual([]);
@@ -157,26 +178,26 @@ describe('Full Claude.ai connection flow', () => {
   }, 10_000);
 
   it('receives a valid access token', async () => {
-    const client = new MockClaudeClient({ baseUrl });
+    const client = new MockClaudeClient({ baseUrl, ...TEST_LOGIN });
     const result = await client.connect();
     expect(result.accessToken).toBeTruthy();
     expect(typeof result.accessToken).toBe('string');
   }, 10_000);
 
   it('receives a session ID after initialize', async () => {
-    const client = new MockClaudeClient({ baseUrl });
+    const client = new MockClaudeClient({ baseUrl, ...TEST_LOGIN });
     const result = await client.connect();
     expect(result.sessionId).toBeTruthy();
   }, 10_000);
 
   it('server returns protocolVersion 2025-03-26', async () => {
-    const client = new MockClaudeClient({ baseUrl });
+    const client = new MockClaudeClient({ baseUrl, ...TEST_LOGIN });
     const result = await client.connect();
     expect(result.protocolVersion).toBe('2025-03-26');
   }, 10_000);
 
   it('tools/list returns at least one tool', async () => {
-    const client = new MockClaudeClient({ baseUrl });
+    const client = new MockClaudeClient({ baseUrl, ...TEST_LOGIN });
     const result = await client.connect();
     expect(Array.isArray(result.tools)).toBe(true);
     expect((result.tools ?? []).length).toBeGreaterThan(0);

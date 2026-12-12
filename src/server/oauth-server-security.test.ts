@@ -73,6 +73,39 @@ const { mockMcpServer, mockNodeRedClient, MockNodeRedEventListener } = vi.hoiste
   return { mockMcpServer: mcpServer, mockNodeRedClient: nodeRedClient, MockNodeRedEventListener };
 });
 
+// The live Node-RED login check is replaced by a fixed test login.
+vi.mock('./nodered-login.js', () => ({
+  configuredNodeRedUrl: () => 'https://nodered.test',
+  nodeRedAuth: {
+    login: vi.fn(async (input: { username?: string; password?: string; apiToken?: string }) => {
+      const url = 'https://nodered.test';
+      if (input.apiToken) {
+        return input.apiToken === 'test-api-token-0123456789'
+          ? {
+              ok: true,
+              credentials: { url, authType: 'bearer', token: input.apiToken },
+              userId: 'api-token',
+            }
+          : { ok: false, reason: 'invalid_credentials' };
+      }
+      if (!input.username || !input.password) return { ok: false, reason: 'missing_credentials' };
+      if (input.username === 'nodered-user' && input.password === 'test-nodered-password-0123') {
+        return {
+          ok: true,
+          credentials: {
+            url,
+            authType: 'basic',
+            username: input.username,
+            password: input.password,
+          },
+          userId: input.username,
+        };
+      }
+      return { ok: false, reason: 'invalid_credentials' };
+    }),
+  },
+}));
+
 vi.mock('../services/nodered-event-listener.js', () => ({
   NodeRedEventListener: MockNodeRedEventListener,
 }));
@@ -105,8 +138,17 @@ function makeCodeChallenge(verifier: string): string {
 
 let app: any;
 let oauthServer: any;
+let expressApp: any;
 
-const OWNER_SECRET = 'test-owner-secret-0123456789';
+const NR_USER = 'nodered-user';
+const NR_PASSWORD = 'test-nodered-password-0123';
+const NR_LOGIN = { username: NR_USER, password: NR_PASSWORD };
+const NR_CREDENTIALS = {
+  url: 'https://nodered.test',
+  authType: 'basic',
+  username: NR_USER,
+  password: NR_PASSWORD,
+};
 const DEFAULT_CLIENT_ID = 'claude-ai-client';
 
 beforeEach(async () => {
@@ -115,13 +157,12 @@ beforeEach(async () => {
   process.env.NODERED_SKIP_CREDENTIAL_VALIDATION = 'true';
   process.env.PUBLIC_URL = 'https://mcp-nodered.danielshaprvt.work';
   process.env.CLAUDE_AUTH_REQUIRED = 'true';
-  process.env.OAUTH_OWNER_SECRET = OWNER_SECRET;
 
   const { ExpressApp } = await import('../server/express-app.js');
   const { OAuthServer } = await import('../server/oauth-server.js');
 
   oauthServer = new OAuthServer();
-  const expressApp = new ExpressApp(mockMcpServer as any);
+  expressApp = new ExpressApp(mockMcpServer as any);
   app = expressApp.getApp();
 });
 
@@ -174,17 +215,20 @@ describe('Full OAuth2 + PKCE Authorization Code Flow', () => {
     const verifier = makeCodeVerifier();
     const challenge = makeCodeChallenge(verifier);
 
-    const res = await request(app).post('/authorize').type('form').send({
-      _json: '1',
-      client_id: CLIENT_ID,
-      redirect_uri: REDIRECT_URI,
-      response_type: 'code',
-      code_challenge: challenge,
-      code_challenge_method: 'S256',
-      state: 'test-state',
-      scope: 'mcp:read',
-      owner_secret: OWNER_SECRET,
-    });
+    const res = await request(app)
+      .post('/authorize')
+      .type('form')
+      .send({
+        _json: '1',
+        client_id: CLIENT_ID,
+        redirect_uri: REDIRECT_URI,
+        response_type: 'code',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state: 'test-state',
+        scope: 'mcp:read',
+        ...NR_LOGIN,
+      });
 
     expect(res.status).toBe(200);
     expect(res.body).toHaveProperty('redirect_to');
@@ -200,16 +244,19 @@ describe('Full OAuth2 + PKCE Authorization Code Flow', () => {
     const challenge = makeCodeChallenge(verifier);
 
     // Step 1: Get auth code
-    const authRes = await request(app).post('/authorize').type('form').send({
-      _json: '1',
-      client_id: CLIENT_ID,
-      redirect_uri: REDIRECT_URI,
-      response_type: 'code',
-      code_challenge: challenge,
-      code_challenge_method: 'S256',
-      state: 'state-123',
-      owner_secret: OWNER_SECRET,
-    });
+    const authRes = await request(app)
+      .post('/authorize')
+      .type('form')
+      .send({
+        _json: '1',
+        client_id: CLIENT_ID,
+        redirect_uri: REDIRECT_URI,
+        response_type: 'code',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state: 'state-123',
+        ...NR_LOGIN,
+      });
 
     expect(authRes.status).toBe(200);
     const code = new URL(authRes.body.redirect_to).searchParams.get('code');
@@ -242,16 +289,19 @@ describe('Full OAuth2 + PKCE Authorization Code Flow', () => {
     const challenge = makeCodeChallenge(verifier);
 
     // Auth + token
-    const authRes = await request(app).post('/authorize').type('form').send({
-      _json: '1',
-      client_id: CLIENT_ID,
-      redirect_uri: REDIRECT_URI,
-      response_type: 'code',
-      code_challenge: challenge,
-      code_challenge_method: 'S256',
-      state: 's',
-      owner_secret: OWNER_SECRET,
-    });
+    const authRes = await request(app)
+      .post('/authorize')
+      .type('form')
+      .send({
+        _json: '1',
+        client_id: CLIENT_ID,
+        redirect_uri: REDIRECT_URI,
+        response_type: 'code',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state: 's',
+        ...NR_LOGIN,
+      });
     const code = new URL(authRes.body.redirect_to).searchParams.get('code')!;
 
     const tokenRes = await request(app).post('/token').type('form').send({
@@ -290,16 +340,19 @@ describe('PKCE Validation', () => {
 
   async function getCode(verifier: string): Promise<string | null> {
     const challenge = makeCodeChallenge(verifier);
-    const res = await request(app).post('/authorize').type('form').send({
-      _json: '1',
-      client_id: CLIENT_ID,
-      redirect_uri: REDIRECT_URI,
-      response_type: 'code',
-      code_challenge: challenge,
-      code_challenge_method: 'S256',
-      state: 's',
-      owner_secret: OWNER_SECRET,
-    });
+    const res = await request(app)
+      .post('/authorize')
+      .type('form')
+      .send({
+        _json: '1',
+        client_id: CLIENT_ID,
+        redirect_uri: REDIRECT_URI,
+        response_type: 'code',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state: 's',
+        ...NR_LOGIN,
+      });
     if (res.body.redirect_to) {
       return new URL(res.body.redirect_to).searchParams.get('code');
     }
@@ -419,16 +472,19 @@ describe('code_challenge_method Enforcement', () => {
     const verifier = makeCodeVerifier();
     const challenge = makeCodeChallenge(verifier);
 
-    const res = await request(app).post('/authorize').type('form').send({
-      _json: '1',
-      client_id: DEFAULT_CLIENT_ID,
-      redirect_uri: REDIRECT_URI,
-      response_type: 'code',
-      code_challenge: challenge,
-      // code_challenge_method omitted
-      state: 's',
-      owner_secret: OWNER_SECRET,
-    });
+    const res = await request(app)
+      .post('/authorize')
+      .type('form')
+      .send({
+        _json: '1',
+        client_id: DEFAULT_CLIENT_ID,
+        redirect_uri: REDIRECT_URI,
+        response_type: 'code',
+        code_challenge: challenge,
+        // code_challenge_method omitted
+        state: 's',
+        ...NR_LOGIN,
+      });
 
     expect(res.status).toBe(400);
     // error must be a STRING (not an object) to prevent [object Object] display
@@ -438,32 +494,38 @@ describe('code_challenge_method Enforcement', () => {
   it('rejects plain code_challenge_method', async () => {
     const verifier = makeCodeVerifier();
 
-    const res = await request(app).post('/authorize').type('form').send({
-      _json: '1',
-      client_id: DEFAULT_CLIENT_ID,
-      redirect_uri: REDIRECT_URI,
-      response_type: 'code',
-      code_challenge: verifier, // plain method uses raw verifier
-      code_challenge_method: 'plain',
-      state: 's',
-      owner_secret: OWNER_SECRET,
-    });
+    const res = await request(app)
+      .post('/authorize')
+      .type('form')
+      .send({
+        _json: '1',
+        client_id: DEFAULT_CLIENT_ID,
+        redirect_uri: REDIRECT_URI,
+        response_type: 'code',
+        code_challenge: verifier, // plain method uses raw verifier
+        code_challenge_method: 'plain',
+        state: 's',
+        ...NR_LOGIN,
+      });
 
     expect(res.status).toBe(400);
     expect(typeof res.body.error).toBe('string');
   });
 
   it('requires code_challenge to be present', async () => {
-    const res = await request(app).post('/authorize').type('form').send({
-      _json: '1',
-      client_id: DEFAULT_CLIENT_ID,
-      redirect_uri: REDIRECT_URI,
-      response_type: 'code',
-      // code_challenge omitted
-      code_challenge_method: 'S256',
-      state: 's',
-      owner_secret: OWNER_SECRET,
-    });
+    const res = await request(app)
+      .post('/authorize')
+      .type('form')
+      .send({
+        _json: '1',
+        client_id: DEFAULT_CLIENT_ID,
+        redirect_uri: REDIRECT_URI,
+        response_type: 'code',
+        // code_challenge omitted
+        code_challenge_method: 'S256',
+        state: 's',
+        ...NR_LOGIN,
+      });
 
     expect(res.status).toBe(400);
   });
@@ -475,16 +537,19 @@ describe('code_challenge_method Enforcement', () => {
 
 describe('Error Response Format — no [object Object]', () => {
   it('sendError returns { error: string } not { error: object }', async () => {
-    const res = await request(app).post('/authorize').type('form').send({
-      _json: '1',
-      client_id: DEFAULT_CLIENT_ID,
-      redirect_uri: 'https://claude.ai/api/mcp/auth_callback',
-      response_type: 'code',
-      code_challenge: 'x',
-      code_challenge_method: 'plain', // invalid — triggers error
-      state: 's',
-      owner_secret: OWNER_SECRET,
-    });
+    const res = await request(app)
+      .post('/authorize')
+      .type('form')
+      .send({
+        _json: '1',
+        client_id: DEFAULT_CLIENT_ID,
+        redirect_uri: 'https://claude.ai/api/mcp/auth_callback',
+        response_type: 'code',
+        code_challenge: 'x',
+        code_challenge_method: 'plain', // invalid — triggers error
+        state: 's',
+        ...NR_LOGIN,
+      });
 
     expect(res.status).toBe(400);
     // THE FIX: error must be a string so the browser can display it
@@ -525,20 +590,23 @@ describe('Credential Store Security', () => {
   const CLIENT_ID = DEFAULT_CLIENT_ID;
   const REDIRECT_URI = 'https://claude.ai/api/mcp/auth_callback';
 
-  it('access token does not contain the owner secret', async () => {
+  it('access token does not contain the Node-RED password', async () => {
     const verifier = makeCodeVerifier();
     const challenge = makeCodeChallenge(verifier);
 
-    const authRes = await request(app).post('/authorize').type('form').send({
-      _json: '1',
-      client_id: CLIENT_ID,
-      redirect_uri: REDIRECT_URI,
-      response_type: 'code',
-      code_challenge: challenge,
-      code_challenge_method: 'S256',
-      state: 's',
-      owner_secret: OWNER_SECRET,
-    });
+    const authRes = await request(app)
+      .post('/authorize')
+      .type('form')
+      .send({
+        _json: '1',
+        client_id: CLIENT_ID,
+        redirect_uri: REDIRECT_URI,
+        response_type: 'code',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state: 's',
+        ...NR_LOGIN,
+      });
 
     const code = new URL(authRes.body.redirect_to).searchParams.get('code')!;
     const tokenRes = await request(app).post('/token').type('form').send({
@@ -551,7 +619,7 @@ describe('Credential Store Security', () => {
 
     const rawToken = tokenRes.body.access_token;
     // Token must not contain the password in any form
-    expect(rawToken).not.toContain(OWNER_SECRET);
+    expect(rawToken).not.toContain(NR_PASSWORD);
     // Token should be an opaque hex/base64 string, not JSON
     expect(() => JSON.parse(rawToken)).toThrow();
   });
@@ -560,16 +628,19 @@ describe('Credential Store Security', () => {
     const verifier = makeCodeVerifier();
     const challenge = makeCodeChallenge(verifier);
 
-    const authRes = await request(app).post('/authorize').type('form').send({
-      _json: '1',
-      client_id: CLIENT_ID,
-      redirect_uri: REDIRECT_URI,
-      response_type: 'code',
-      code_challenge: challenge,
-      code_challenge_method: 'S256',
-      state: 's',
-      owner_secret: OWNER_SECRET,
-    });
+    const authRes = await request(app)
+      .post('/authorize')
+      .type('form')
+      .send({
+        _json: '1',
+        client_id: CLIENT_ID,
+        redirect_uri: REDIRECT_URI,
+        response_type: 'code',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state: 's',
+        ...NR_LOGIN,
+      });
 
     const code = new URL(authRes.body.redirect_to).searchParams.get('code')!;
     const tokenRes = await request(app).post('/token').type('form').send({
@@ -698,7 +769,7 @@ describe('CORS Origin Enforcement', () => {
         code_challenge: challenge,
         code_challenge_method: 'S256',
         state: 's',
-        owner_secret: OWNER_SECRET,
+        ...NR_LOGIN,
       });
 
     // Must NOT be a CORS error — status 200 or 400 are fine, 500 CORS error is not
@@ -747,16 +818,19 @@ describe('Token Exchange Security', () => {
     const verifier = makeCodeVerifier();
     const challenge = makeCodeChallenge(verifier);
 
-    const authRes = await request(app).post('/authorize').type('form').send({
-      _json: '1',
-      client_id: DEFAULT_CLIENT_ID,
-      redirect_uri: 'https://claude.ai/api/mcp/auth_callback',
-      response_type: 'code',
-      code_challenge: challenge,
-      code_challenge_method: 'S256',
-      state: 's',
-      owner_secret: OWNER_SECRET,
-    });
+    const authRes = await request(app)
+      .post('/authorize')
+      .type('form')
+      .send({
+        _json: '1',
+        client_id: DEFAULT_CLIENT_ID,
+        redirect_uri: 'https://claude.ai/api/mcp/auth_callback',
+        response_type: 'code',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state: 's',
+        ...NR_LOGIN,
+      });
 
     const code = new URL(authRes.body.redirect_to).searchParams.get('code')!;
 
@@ -786,16 +860,19 @@ describe('Token Exchange Security', () => {
     const verifier = makeCodeVerifier();
     const challenge = makeCodeChallenge(verifier);
 
-    const authRes = await request(app).post('/authorize').type('form').send({
-      _json: '1',
-      client_id: DEFAULT_CLIENT_ID,
-      redirect_uri: 'https://claude.ai/api/mcp/auth_callback',
-      response_type: 'code',
-      code_challenge: challenge,
-      code_challenge_method: 'S256',
-      state: 's',
-      owner_secret: OWNER_SECRET,
-    });
+    const authRes = await request(app)
+      .post('/authorize')
+      .type('form')
+      .send({
+        _json: '1',
+        client_id: DEFAULT_CLIENT_ID,
+        redirect_uri: 'https://claude.ai/api/mcp/auth_callback',
+        response_type: 'code',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state: 's',
+        ...NR_LOGIN,
+      });
 
     const code = new URL(authRes.body.redirect_to).searchParams.get('code')!;
 
@@ -887,10 +964,10 @@ describe('OAuth Discovery Endpoints', () => {
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 12. Owner Gate — only the owner can obtain an authorization code
+// 12. Sign-in — a code is issued only after a valid Node-RED login
 // ─────────────────────────────────────────────────────────────────────────────
 
-describe('Owner Gate', () => {
+describe('Node-RED login sign-in', () => {
   const REDIRECT_URI = 'https://claude.ai/api/mcp/auth_callback';
 
   function authorizeBody(extra: Record<string, string> = {}): Record<string, string> {
@@ -929,71 +1006,126 @@ describe('Owner Gate', () => {
     return tokenRes.body.access_token as string;
   }
 
-  it('refuses to issue a code without the owner secret', async () => {
+  it('refuses to issue a code without a Node-RED login', async () => {
     const res = await request(app).post('/authorize').type('form').send(authorizeBody());
+    expect(res.status).toBe(400);
+    expect(res.body.redirect_to).toBeUndefined();
+  });
+
+  it('refuses to issue a code with a wrong Node-RED password', async () => {
+    const res = await request(app)
+      .post('/authorize')
+      .type('form')
+      .send(authorizeBody({ username: NR_USER, password: 'wrong-password' }));
     expect(res.status).toBe(401);
     expect(res.body.redirect_to).toBeUndefined();
   });
 
-  it('refuses to issue a code with a wrong owner secret', async () => {
-    const res = await request(app)
-      .post('/authorize')
-      .type('form')
-      .send(authorizeBody({ owner_secret: 'wrong-secret-0123456789' }));
-    expect(res.status).toBe(401);
-    expect(res.body.redirect_to).toBeUndefined();
+  it('issues a code for a valid Node-RED API token', async () => {
+    const accessToken = await getAccessToken({ api_token: 'test-api-token-0123456789' });
+    const mcpRes = await request(app)
+      .post('/mcp')
+      .set('Authorization', `Bearer ${accessToken}`)
+      .set('Content-Type', 'application/json')
+      .send({
+        jsonrpc: '2.0',
+        method: 'tools/call',
+        params: { name: 'get_flows', arguments: {} },
+        id: 7,
+      });
+    expect(mcpRes.status).toBe(200);
+    expect(mockMcpServer.callToolPublic).toHaveBeenCalledWith(
+      'get_flows',
+      {},
+      { url: 'https://nodered.test', authType: 'bearer', token: 'test-api-token-0123456789' }
+    );
   });
 
-  it('refuses every sign-in when OAUTH_OWNER_SECRET is unset (fail closed)', async () => {
-    delete process.env.OAUTH_OWNER_SECRET;
-    const res = await request(app)
-      .post('/authorize')
-      .type('form')
-      .send(authorizeBody({ owner_secret: '' }));
-    expect(res.status).toBe(503);
-    expect(res.body.redirect_to).toBeUndefined();
-
-    const res2 = await request(app)
-      .post('/authorize')
-      .type('form')
-      .send(authorizeBody({ owner_secret: OWNER_SECRET }));
-    expect(res2.status).toBe(503);
-    expect(res2.body.redirect_to).toBeUndefined();
-  });
-
-  it('refuses every sign-in when OAUTH_OWNER_SECRET is too short', async () => {
-    process.env.OAUTH_OWNER_SECRET = 'short';
-    const res = await request(app)
-      .post('/authorize')
-      .type('form')
-      .send(authorizeBody({ owner_secret: 'short' }));
+  it('refuses sign-in when the Node-RED instance has no login enabled', async () => {
+    const { nodeRedAuth } = await import('./nodered-login.js');
+    vi.mocked(nodeRedAuth.login).mockResolvedValueOnce({
+      ok: false,
+      reason: 'nodered_login_disabled',
+    });
+    const res = await request(app).post('/authorize').type('form').send(authorizeBody(NR_LOGIN));
     expect(res.status).toBe(503);
     expect(res.body.redirect_to).toBeUndefined();
   });
 
-  it('locks out after repeated wrong secrets, even if the right one follows', async () => {
+  it('reports an unreachable Node-RED without counting it as a wrong login', async () => {
+    const { nodeRedAuth } = await import('./nodered-login.js');
+    for (let i = 0; i < 6; i++) {
+      vi.mocked(nodeRedAuth.login).mockResolvedValueOnce({
+        ok: false,
+        reason: 'nodered_unreachable',
+      });
+      const res = await request(app).post('/authorize').type('form').send(authorizeBody(NR_LOGIN));
+      expect(res.status).toBe(502);
+    }
+    const res = await request(app).post('/authorize').type('form').send(authorizeBody(NR_LOGIN));
+    expect(res.status).toBe(200);
+  });
+
+  it('locks out after repeated wrong logins, even if the right one follows', async () => {
     for (let i = 0; i < 5; i++) {
       const res = await request(app)
         .post('/authorize')
         .type('form')
-        .send(authorizeBody({ owner_secret: `wrong-secret-attempt-${i}` }));
+        .send(authorizeBody({ username: NR_USER, password: `wrong-password-${i}` }));
       expect(res.status).toBe(401);
     }
-    const res = await request(app)
-      .post('/authorize')
-      .type('form')
-      .send(authorizeBody({ owner_secret: OWNER_SECRET }));
+    const res = await request(app).post('/authorize').type('form').send(authorizeBody(NR_LOGIN));
     expect(res.status).toBe(429);
     expect(res.body.redirect_to).toBeUndefined();
   });
 
-  it('ignores a submitted Node-RED URL and empty token: tools run on the server config only', async () => {
+  it('runs tools with the sign-in login on /messages and /api/events too', async () => {
+    const accessToken = await getAccessToken(NR_LOGIN);
+    for (const path of ['/messages', '/api/events']) {
+      mockMcpServer.callToolPublic.mockClear();
+      const res = await request(app)
+        .post(path)
+        .set('Authorization', `Bearer ${accessToken}`)
+        .set('Content-Type', 'application/json')
+        .send({
+          jsonrpc: '2.0',
+          method: 'tools/call',
+          params: { name: 'get_flows', arguments: {} },
+          id: 9,
+        });
+      expect(res.status).toBe(200);
+      expect(mockMcpServer.callToolPublic).toHaveBeenCalledWith('get_flows', {}, NR_CREDENTIALS);
+    }
+  });
+
+  it('refuses an OAuth token that carries no Node-RED login', async () => {
+    const internal = expressApp.oauthServer;
+    const token = internal.createAccessToken({
+      clientId: DEFAULT_CLIENT_ID,
+      userId: 'someone',
+      scopes: ['mcp:read'],
+    });
+    const res = await request(app)
+      .post('/mcp')
+      .set('Authorization', `Bearer ${token.token}`)
+      .set('Content-Type', 'application/json')
+      .send({
+        jsonrpc: '2.0',
+        method: 'tools/call',
+        params: { name: 'get_flows', arguments: {} },
+        id: 8,
+      });
+    expect(res.status).toBe(401);
+    expect(mockMcpServer.callToolPublic).not.toHaveBeenCalled();
+  });
+
+  it('ignores a submitted Node-RED URL: tools run with the checked login on the configured Node-RED', async () => {
     const axios = (await import('axios')).default;
     const axiosSpy = vi.spyOn(axios, 'get');
     const fetchSpy = vi.spyOn(global, 'fetch');
 
     const accessToken = await getAccessToken({
-      owner_secret: OWNER_SECRET,
+      ...NR_LOGIN,
       nr_url: 'https://attacker.example',
       auth_type: 'bearer',
       nr_token: '',
@@ -1020,7 +1152,7 @@ describe('Owner Gate', () => {
         id: 2,
       });
     expect(mcpRes.status).toBe(200);
-    expect(mockMcpServer.callToolPublic).toHaveBeenCalledWith('get_flows', {}, undefined);
+    expect(mockMcpServer.callToolPublic).toHaveBeenCalledWith('get_flows', {}, NR_CREDENTIALS);
 
     axiosSpy.mockRestore();
     fetchSpy.mockRestore();
@@ -1044,7 +1176,9 @@ describe('Owner Gate', () => {
     expect(res.text).not.toContain('nodered.private.example');
     expect(res.text).not.toContain('nr_url');
     expect(res.text).not.toContain('nr_token');
-    expect(res.text).toContain('owner_secret');
+    expect(res.text).not.toContain('owner_secret');
+    expect(res.text).toContain('id="username"');
+    expect(res.text).toContain('id="password"');
   });
 
   it('escapes script-breaking characters in reflected OAuth parameters', async () => {
@@ -1078,63 +1212,66 @@ describe('Owner Gate', () => {
     return { lines, events: lines.map(l => JSON.parse(l) as Record<string, unknown>) };
   }
 
-  it('audits successful sign-ins with client_id and never the secret or tokens', async () => {
+  it('audits successful sign-ins with client_id and user, never the password or tokens', async () => {
     let accessToken = '';
     const { lines, events } = await captureAudit(async () => {
-      accessToken = await getAccessToken({ owner_secret: OWNER_SECRET });
+      accessToken = await getAccessToken(NR_LOGIN);
     });
     const success = events.find(e => e.event === 'oauth.authorize' && e.outcome === 'success');
     expect(success).toMatchObject({
       audit: true,
       service: 'node-red-mcp',
       client_id: DEFAULT_CLIENT_ID,
+      user_id: NR_USER,
+      auth_method: 'basic',
     });
     expect(success?.['@timestamp']).toEqual(expect.any(String));
     expect(events.some(e => e.event === 'oauth.token.issue' && e.outcome === 'success')).toBe(true);
-    expect(lines.some(l => l.includes(OWNER_SECRET))).toBe(false);
+    expect(lines.some(l => l.includes(NR_PASSWORD))).toBe(false);
     expect(lines.some(l => l.includes(accessToken))).toBe(false);
   });
 
-  it('audits failed sign-ins with a reason and without the submitted secret', async () => {
+  it('audits failed sign-ins with a reason and without the submitted password', async () => {
     const { lines, events } = await captureAudit(() =>
       request(app)
         .post('/authorize')
         .type('form')
         .set('CF-Connecting-IP', '203.0.113.7')
         .set('User-Agent', 'audit-test-agent')
-        .send(authorizeBody({ owner_secret: 'wrong-secret-not-logged' }))
+        .send(authorizeBody({ username: NR_USER, password: 'wrong-password-not-logged' }))
     );
     const failure = events.find(e => e.event === 'oauth.authorize');
     expect(failure).toMatchObject({
       outcome: 'failure',
-      reason: 'wrong_owner_secret',
+      reason: 'invalid_credentials',
       client_id: DEFAULT_CLIENT_ID,
       client_ip: '203.0.113.7',
       ip_source: 'cf-connecting-ip',
       user_agent: 'audit-test-agent',
     });
-    expect(lines.some(l => l.includes('wrong-secret-not-logged'))).toBe(false);
+    expect(lines.some(l => l.includes('wrong-password-not-logged'))).toBe(false);
     // The specific event covers the 401, so no generic duplicate is written
     expect(events.some(e => e.event === 'http.unauthorized')).toBe(false);
   });
 
-  it('audits a missing owner secret and a disabled gate with their reasons', async () => {
+  it('audits a missing login and a Node-RED without login with their reasons', async () => {
     const missing = await captureAudit(() =>
       request(app).post('/authorize').type('form').send(authorizeBody())
     );
     expect(missing.events.find(e => e.event === 'oauth.authorize')?.reason).toBe(
-      'missing_owner_secret'
+      'missing_credentials'
     );
 
-    delete process.env.OAUTH_OWNER_SECRET;
+    const { nodeRedAuth } = await import('./nodered-login.js');
+    vi.mocked(nodeRedAuth.login).mockResolvedValueOnce({
+      ok: false,
+      reason: 'nodered_login_disabled',
+    });
     const disabled = await captureAudit(() =>
-      request(app)
-        .post('/authorize')
-        .type('form')
-        .send(authorizeBody({ owner_secret: OWNER_SECRET }))
+      request(app).post('/authorize').type('form').send(authorizeBody(NR_LOGIN))
     );
     expect(disabled.events.find(e => e.event === 'oauth.authorize')?.reason).toBe(
-      'owner_secret_not_configured'
+      'nodered_login_disabled'
     );
   });
 
@@ -1170,7 +1307,7 @@ describe('Owner Gate', () => {
   });
 
   it('audits every MCP tool call with tool, client and outcome but no arguments', async () => {
-    const accessToken = await getAccessToken({ owner_secret: OWNER_SECRET });
+    const accessToken = await getAccessToken(NR_LOGIN);
     const { lines, events } = await captureAudit(() =>
       request(app)
         .post('/mcp')
@@ -1188,7 +1325,7 @@ describe('Owner Gate', () => {
       outcome: 'success',
       tool: 'get_flows',
       client_id: DEFAULT_CLIENT_ID,
-      user_id: 'mcp-owner',
+      user_id: NR_USER,
       auth_method: 'oauth',
     });
     expect(call?.duration_ms).toEqual(expect.any(Number));
@@ -1197,7 +1334,7 @@ describe('Owner Gate', () => {
   });
 
   it('audits failed tool calls', async () => {
-    const accessToken = await getAccessToken({ owner_secret: OWNER_SECRET });
+    const accessToken = await getAccessToken(NR_LOGIN);
     mockMcpServer.callToolPublic.mockImplementationOnce(() =>
       Promise.reject(new TypeError('boom with private detail'))
     );
@@ -1240,7 +1377,7 @@ describe('Owner Gate', () => {
       .post('/authorize')
       .type('form')
       .send({
-        ...authorizeBody({ owner_secret: OWNER_SECRET }),
+        ...authorizeBody(NR_LOGIN),
         code_challenge: makeCodeChallenge(verifier),
       });
     const code = new URL(authRes.body.redirect_to).searchParams.get('code')!;
@@ -1322,7 +1459,7 @@ describe('Client and redirect validation', () => {
         response_type: 'code',
         code_challenge: makeCodeChallenge(makeCodeVerifier()),
         code_challenge_method: 'S256',
-        owner_secret: OWNER_SECRET,
+        ...NR_LOGIN,
       });
     expect(res.status).toBe(400);
     expect(res.body.redirect_to).toBeUndefined();

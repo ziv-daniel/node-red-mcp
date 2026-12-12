@@ -141,8 +141,11 @@ COPY --chown=mcpserver:mcpserver docker/docker-entrypoint.sh /usr/local/bin/
 COPY --chown=mcpserver:mcpserver flows/ ./flows/
 
 # Make entrypoint executable
+# /app/data holds the saved Claude.ai sign-ins; mount it as a volume to keep
+# them across redeploys
 USER root
-RUN chmod +x /usr/local/bin/docker-entrypoint.sh
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh && \
+    mkdir -p /app/data && chown mcpserver:mcpserver /app/data
 USER mcpserver
 
 # Health check
