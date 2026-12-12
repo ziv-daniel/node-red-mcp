@@ -192,12 +192,10 @@ export class MockClaudeClient {
         // Direct redirect (legacy/auto-approve)
         location = authGet.headers['location'] as string;
       } else if (authGet.status === 200) {
-        // HTML form — POST credentials (NODERED_SKIP_CREDENTIAL_VALIDATION=true in tests)
+        // HTML form — POST the owner secret (the server must run with the same OAUTH_OWNER_SECRET)
         const authorizePostUrl = new URL(authorizeUrl);
         const formBody = new URLSearchParams({
-          nr_url: 'http://localhost:1880',
-          auth_type: 'bearer',
-          nr_token: 'test-token',
+          owner_secret: process.env.OAUTH_OWNER_SECRET ?? '',
         });
         const authPost = await request(
           `${authorizePostUrl.origin}${authorizePostUrl.pathname}${authorizePostUrl.search}`,
