@@ -18,6 +18,8 @@ import { createHash, randomBytes } from 'node:crypto';
 import request from 'supertest';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
+import { auditLog } from '../utils/audit-log.js';
+
 // ── Hoisted mocks (must be defined before any import resolution) ──────────────
 const { mockMcpServer, mockNodeRedClient, MockNodeRedEventListener } = vi.hoisted(() => {
   const nodeRedClient = {
@@ -1060,27 +1062,233 @@ describe('Owner Gate', () => {
     expect(res.text).not.toContain('</script><script>alert(1)');
   });
 
-  it('logs successful sign-ins with client_id and never the secret', async () => {
-    const logSpy = vi.spyOn(console, 'log');
-    await getAccessToken({ owner_secret: OWNER_SECRET });
-    const lines = logSpy.mock.calls.map(args => args.join(' '));
-    expect(
-      lines.some(l => l.includes('[AUTH POST] success') && l.includes(DEFAULT_CLIENT_ID))
-    ).toBe(true);
+  /** Capture audit lines written while `fn` runs. */
+  async function captureAudit(fn: () => Promise<unknown>): Promise<{
+    lines: string[];
+    events: Record<string, unknown>[];
+  }> {
+    const lines: string[] = [];
+    auditLog.flush();
+    auditLog.setSink(line => lines.push(line));
+    try {
+      await fn();
+    } finally {
+      auditLog.setSink(() => undefined);
+    }
+    return { lines, events: lines.map(l => JSON.parse(l) as Record<string, unknown>) };
+  }
+
+  it('audits successful sign-ins with client_id and never the secret or tokens', async () => {
+    let accessToken = '';
+    const { lines, events } = await captureAudit(async () => {
+      accessToken = await getAccessToken({ owner_secret: OWNER_SECRET });
+    });
+    const success = events.find(e => e.event === 'oauth.authorize' && e.outcome === 'success');
+    expect(success).toMatchObject({
+      audit: true,
+      service: 'node-red-mcp',
+      client_id: DEFAULT_CLIENT_ID,
+    });
+    expect(success?.['@timestamp']).toEqual(expect.any(String));
+    expect(events.some(e => e.event === 'oauth.token.issue' && e.outcome === 'success')).toBe(true);
     expect(lines.some(l => l.includes(OWNER_SECRET))).toBe(false);
-    logSpy.mockRestore();
+    expect(lines.some(l => l.includes(accessToken))).toBe(false);
   });
 
-  it('logs failed sign-ins without the submitted secret', async () => {
-    const warnSpy = vi.spyOn(console, 'warn');
-    await request(app)
+  it('audits failed sign-ins with a reason and without the submitted secret', async () => {
+    const { lines, events } = await captureAudit(() =>
+      request(app)
+        .post('/authorize')
+        .type('form')
+        .set('CF-Connecting-IP', '203.0.113.7')
+        .set('User-Agent', 'audit-test-agent')
+        .send(authorizeBody({ owner_secret: 'wrong-secret-not-logged' }))
+    );
+    const failure = events.find(e => e.event === 'oauth.authorize');
+    expect(failure).toMatchObject({
+      outcome: 'failure',
+      reason: 'wrong_owner_secret',
+      client_id: DEFAULT_CLIENT_ID,
+      client_ip: '203.0.113.7',
+      ip_source: 'cf-connecting-ip',
+      user_agent: 'audit-test-agent',
+    });
+    expect(lines.some(l => l.includes('wrong-secret-not-logged'))).toBe(false);
+    // The specific event covers the 401, so no generic duplicate is written
+    expect(events.some(e => e.event === 'http.unauthorized')).toBe(false);
+  });
+
+  it('audits a missing owner secret and a disabled gate with their reasons', async () => {
+    const missing = await captureAudit(() =>
+      request(app).post('/authorize').type('form').send(authorizeBody())
+    );
+    expect(missing.events.find(e => e.event === 'oauth.authorize')?.reason).toBe(
+      'missing_owner_secret'
+    );
+
+    delete process.env.OAUTH_OWNER_SECRET;
+    const disabled = await captureAudit(() =>
+      request(app)
+        .post('/authorize')
+        .type('form')
+        .send(authorizeBody({ owner_secret: OWNER_SECRET }))
+    );
+    expect(disabled.events.find(e => e.event === 'oauth.authorize')?.reason).toBe(
+      'owner_secret_not_configured'
+    );
+  });
+
+  it('audits views of the sign-in page and rejected client_ids', async () => {
+    const { events } = await captureAudit(async () => {
+      await request(app)
+        .get('/authorize')
+        .query({
+          client_id: DEFAULT_CLIENT_ID,
+          redirect_uri: REDIRECT_URI,
+          response_type: 'code',
+          code_challenge: makeCodeChallenge(makeCodeVerifier()),
+          code_challenge_method: 'S256',
+        });
+      await request(app)
+        .get('/authorize')
+        .query({
+          client_id: 'https://evil.example/client.json',
+          redirect_uri: 'https://evil.example/cb',
+          response_type: 'code',
+          code_challenge: makeCodeChallenge(makeCodeVerifier()),
+          code_challenge_method: 'S256',
+        });
+    });
+    const views = events.filter(e => e.event === 'oauth.authorize.view');
+    expect(views[0]).toMatchObject({ outcome: 'success', client_id: DEFAULT_CLIENT_ID });
+    expect(views[0]?.path).toBeUndefined();
+    expect(views[1]).toMatchObject({
+      outcome: 'failure',
+      reason: 'unknown_client',
+      redirect_origin: 'https://evil.example',
+    });
+  });
+
+  it('audits every MCP tool call with tool, client and outcome but no arguments', async () => {
+    const accessToken = await getAccessToken({ owner_secret: OWNER_SECRET });
+    const { lines, events } = await captureAudit(() =>
+      request(app)
+        .post('/mcp')
+        .set('Authorization', `Bearer ${accessToken}`)
+        .set('Content-Type', 'application/json')
+        .send({
+          jsonrpc: '2.0',
+          method: 'tools/call',
+          params: { name: 'get_flows', arguments: { marker: 'argument-not-logged' } },
+          id: 3,
+        })
+    );
+    const call = events.find(e => e.event === 'mcp.tool_call');
+    expect(call).toMatchObject({
+      outcome: 'success',
+      tool: 'get_flows',
+      client_id: DEFAULT_CLIENT_ID,
+      user_id: 'mcp-owner',
+      auth_method: 'oauth',
+    });
+    expect(call?.duration_ms).toEqual(expect.any(Number));
+    expect(lines.some(l => l.includes('argument-not-logged'))).toBe(false);
+    expect(lines.some(l => l.includes(accessToken))).toBe(false);
+  });
+
+  it('audits failed tool calls', async () => {
+    const accessToken = await getAccessToken({ owner_secret: OWNER_SECRET });
+    mockMcpServer.callToolPublic.mockImplementationOnce(() =>
+      Promise.reject(new TypeError('boom with private detail'))
+    );
+    const { lines, events } = await captureAudit(() =>
+      request(app)
+        .post('/mcp')
+        .set('Authorization', `Bearer ${accessToken}`)
+        .set('Content-Type', 'application/json')
+        .send({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'get_flows' }, id: 4 })
+    );
+    expect(events.find(e => e.event === 'mcp.tool_call')).toMatchObject({
+      outcome: 'failure',
+      reason: 'TypeError',
+      tool: 'get_flows',
+    });
+    expect(lines.some(l => l.includes('private detail'))).toBe(false);
+  });
+
+  it('audits 401s on the MCP endpoint without logging the presented token', async () => {
+    const { lines, events } = await captureAudit(() =>
+      request(app)
+        .post('/mcp')
+        .set('Authorization', 'Bearer not-a-real-token-value')
+        .set('Content-Type', 'application/json')
+        .send({ jsonrpc: '2.0', method: 'tools/list', id: 5 })
+    );
+    expect(events.find(e => e.event === 'http.unauthorized')).toMatchObject({
+      outcome: 'failure',
+      http_status: 401,
+      method: 'POST',
+      path: '/mcp',
+      auth_method: 'bearer',
+    });
+    expect(lines.some(l => l.includes('not-a-real-token-value'))).toBe(false);
+  });
+
+  it('audits refresh, revoke and client registration', async () => {
+    const verifier = makeCodeVerifier();
+    const authRes = await request(app)
       .post('/authorize')
       .type('form')
-      .send(authorizeBody({ owner_secret: 'wrong-secret-not-logged' }));
-    const lines = warnSpy.mock.calls.map(args => args.join(' '));
-    expect(lines.some(l => l.includes('[AUTH POST] failed owner secret'))).toBe(true);
-    expect(lines.some(l => l.includes('wrong-secret-not-logged'))).toBe(false);
-    warnSpy.mockRestore();
+      .send({
+        ...authorizeBody({ owner_secret: OWNER_SECRET }),
+        code_challenge: makeCodeChallenge(verifier),
+      });
+    const code = new URL(authRes.body.redirect_to).searchParams.get('code')!;
+    const tokenRes = await request(app).post('/token').type('form').send({
+      grant_type: 'authorization_code',
+      code,
+      code_verifier: verifier,
+      redirect_uri: REDIRECT_URI,
+      client_id: DEFAULT_CLIENT_ID,
+    });
+    const refreshToken = tokenRes.body.refresh_token as string;
+
+    const { lines, events } = await captureAudit(async () => {
+      await request(app)
+        .post('/token')
+        .type('form')
+        .send({ grant_type: 'refresh_token', refresh_token: refreshToken });
+      await request(app)
+        .post('/token')
+        .type('form')
+        .send({ grant_type: 'refresh_token', refresh_token: refreshToken });
+      await request(app)
+        .post('/oauth/revoke')
+        .type('form')
+        .send({ token: refreshToken, token_type_hint: 'refresh_token' });
+      await request(app)
+        .post('/register')
+        .send({ client_name: 'Audit Test', redirect_uris: [REDIRECT_URI] });
+      await request(app)
+        .post('/register')
+        .send({ client_name: 'Evil', redirect_uris: ['https://evil.example/cb'] });
+    });
+
+    const refreshes = events.filter(e => e.event === 'oauth.token.refresh');
+    expect(refreshes[0]).toMatchObject({ outcome: 'success', client_id: DEFAULT_CLIENT_ID });
+    expect(refreshes[1]).toMatchObject({ outcome: 'failure', reason: 'invalid_refresh_token' });
+    expect(events.find(e => e.event === 'oauth.token.revoke')).toMatchObject({
+      outcome: 'success',
+      token_type_hint: 'refresh_token',
+    });
+    const registrations = events.filter(e => e.event === 'oauth.client.register');
+    expect(registrations[0]).toMatchObject({ outcome: 'success' });
+    expect(registrations[1]).toMatchObject({
+      outcome: 'failure',
+      reason: 'redirect_uri_not_allowed',
+      redirect_origin: 'https://evil.example',
+    });
+    expect(lines.some(l => l.includes(refreshToken))).toBe(false);
   });
 });
 

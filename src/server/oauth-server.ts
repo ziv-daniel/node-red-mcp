@@ -17,6 +17,7 @@ import type {
   NodeRedCredentials,
   OAuthAuthorizationServerMetadata,
 } from '../types/oauth.js';
+import { auditLog, auditOrigin } from '../utils/audit-log.js';
 
 const TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour
 const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
@@ -90,11 +91,6 @@ export function ownerSecretMatches(candidate: string, expected: string): boolean
   const a = scryptSync(candidate, OWNER_SECRET_SALT, 32);
   const b = scryptSync(expected, OWNER_SECRET_SALT, 32);
   return timingSafeEqual(a, b);
-}
-
-/** Make an untrusted value safe for a single log line. */
-function logValue(value: string | undefined): string {
-  return JSON.stringify(value ?? '').slice(0, 200);
 }
 
 export class OAuthServer {
@@ -371,6 +367,10 @@ export class OAuthServer {
       };
 
       if (!redirect_uris?.length) {
+        auditLog.logRequest(req, 'oauth.client.register', {
+          outcome: 'failure',
+          reason: 'missing_redirect_uris',
+        });
         res
           .status(400)
           .json({ error: 'invalid_client_metadata', error_description: 'redirect_uris required' });
@@ -380,6 +380,11 @@ export class OAuthServer {
       // Validate all redirect URIs against allowlist
       const invalidUris = redirect_uris.filter(uri => !isAllowedRedirectUri(uri));
       if (invalidUris.length > 0) {
+        auditLog.logRequest(req, 'oauth.client.register', {
+          outcome: 'failure',
+          reason: 'redirect_uri_not_allowed',
+          redirect_origin: auditOrigin(invalidUris[0]),
+        });
         res.status(400).json({
           error: 'invalid_client_metadata',
           error_description: 'One or more redirect_uris are not allowed',
@@ -393,6 +398,11 @@ export class OAuthServer {
         scopes: scope ? scope.split(' ') : ['mcp:read', 'mcp:write'],
       });
 
+      auditLog.logRequest(req, 'oauth.client.register', {
+        outcome: 'success',
+        client_id: client.clientId,
+        redirect_origin: auditOrigin(redirect_uris[0]),
+      });
       res.status(201).json({
         client_id: client.clientId,
         client_name: client.name,
@@ -427,7 +437,17 @@ export class OAuthServer {
         code_challenge_method,
       } = req.query as Record<string, string | undefined>;
 
+      const auditView = (outcome: 'success' | 'failure', reason?: string): void => {
+        auditLog.logRequest(req, 'oauth.authorize.view', {
+          outcome,
+          reason,
+          client_id,
+          redirect_origin: auditOrigin(redirect_uri),
+        });
+      };
+
       if (!client_id || response_type !== 'code' || !code_challenge) {
+        auditView('failure', 'invalid_request');
         res.status(400).json({ error: 'invalid_request' });
         return;
       }
@@ -461,7 +481,7 @@ export class OAuthServer {
           this.clients.set(client_id, newClient);
           client = newClient;
         } else {
-          console.warn(`[AUTH GET] rejected unknown client_id=${logValue(client_id)}`);
+          auditView('failure', 'unknown_client');
           res.status(400).json({ error: 'invalid_client', error_description: 'Unknown client_id' });
           return;
         }
@@ -469,12 +489,14 @@ export class OAuthServer {
 
       // Validate redirect_uri against the client's registered URIs
       if (!redirect_uri) {
+        auditView('failure', 'missing_redirect_uri');
         res
           .status(400)
           .json({ error: 'invalid_request', error_description: 'redirect_uri required' });
         return;
       }
       if (!this.isRedirectAllowedForClient(client, redirect_uri)) {
+        auditView('failure', 'redirect_uri_mismatch');
         res.status(400).json({
           error: 'invalid_request',
           error_description: 'redirect_uri does not match registered URIs',
@@ -484,6 +506,7 @@ export class OAuthServer {
 
       // Only S256 PKCE is supported
       if (code_challenge_method && code_challenge_method !== 'S256') {
+        auditView('failure', 'unsupported_pkce_method');
         res.status(400).json({
           error: 'invalid_request',
           error_description: 'Only S256 code_challenge_method is supported',
@@ -494,6 +517,7 @@ export class OAuthServer {
       // Show the owner sign-in form. The Node-RED target and its credentials
       // are fixed in the server configuration and are never asked for here.
       const errorMsg = (req.query.error as string) ?? '';
+      auditView('success');
       // Allow embedding from claude.ai (removes frame restrictions)
       res.removeHeader('X-Frame-Options');
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
@@ -608,8 +632,19 @@ export class OAuthServer {
         owner_secret,
       } = merged;
 
+      const auditAuthorize = (outcome: 'success' | 'failure', reason?: string): void => {
+        res.locals.auditLogged = true;
+        auditLog.logRequest(req, 'oauth.authorize', {
+          outcome,
+          reason,
+          client_id,
+          redirect_origin: auditOrigin(redirect_uri),
+        });
+      };
+
       // Basic param validation
       if (!client_id || !redirect_uri || !code_challenge) {
+        auditAuthorize('failure', 'missing_fields');
         res
           .status(400)
           .json({ error: 'invalid_request', error_description: 'Missing required fields' });
@@ -641,15 +676,14 @@ export class OAuthServer {
       // The client must be known (registered or resolved by GET /authorize)
       const client = this.clients.get(client_id);
       if (!client) {
-        console.warn(
-          `[AUTH POST] rejected unknown client_id=${logValue(client_id)} ip=${logValue(clientIp)}`
-        );
+        auditAuthorize('failure', 'unknown_client');
         res.status(400).json({ error: 'invalid_client', error_description: 'Unknown client_id' });
         return;
       }
 
       // Validate redirect_uri (re-check after POST)
       if (!this.isRedirectAllowedForClient(client, redirect_uri)) {
+        auditAuthorize('failure', 'redirect_uri_mismatch');
         res
           .status(400)
           .json({ error: 'invalid_request', error_description: 'redirect_uri mismatch' });
@@ -658,6 +692,7 @@ export class OAuthServer {
 
       // Require S256 explicitly
       if (!code_challenge_method || code_challenge_method !== 'S256') {
+        auditAuthorize('failure', 'unsupported_pkce_method');
         sendError('code_challenge_method must be S256');
         return;
       }
@@ -666,25 +701,22 @@ export class OAuthServer {
       const expectedSecret = getOwnerSecret();
       if (!expectedSecret) {
         console.warn(
-          `[AUTH POST] refused: OAUTH_OWNER_SECRET is not set or shorter than ${MIN_OWNER_SECRET_LENGTH} chars client_id=${logValue(client_id)} ip=${logValue(clientIp)}`
+          `[AUTH POST] refused: OAUTH_OWNER_SECRET is not set or shorter than ${MIN_OWNER_SECRET_LENGTH} chars`
         );
+        auditAuthorize('failure', 'owner_secret_not_configured');
         sendError('ההתחברות מושבתת בשרת הזה', 503);
         return;
       }
 
       if (this.isLockedOut(clientIp)) {
-        console.warn(
-          `[AUTH POST] locked out after repeated failures client_id=${logValue(client_id)} ip=${logValue(clientIp)}`
-        );
+        auditAuthorize('failure', 'locked_out');
         sendError('יותר מדי ניסיונות שגויים, נסה שוב מאוחר יותר', 429);
         return;
       }
 
       if (!owner_secret || !ownerSecretMatches(owner_secret, expectedSecret)) {
         this.recordFailedAttempt(clientIp);
-        console.warn(
-          `[AUTH POST] failed owner secret client_id=${logValue(client_id)} ip=${logValue(clientIp)}`
-        );
+        auditAuthorize('failure', owner_secret ? 'wrong_owner_secret' : 'missing_owner_secret');
         sendError('סיסמה שגויה', 401);
         return;
       }
@@ -704,7 +736,7 @@ export class OAuthServer {
       const callbackParams = new URLSearchParams({ code: authCode.code });
       if (state) callbackParams.set('state', state);
       const callbackUrl = `${redirect_uri}?${callbackParams.toString()}`;
-      console.log(`[AUTH POST] success client_id=${logValue(client_id)} ip=${logValue(clientIp)}`);
+      auditAuthorize('success');
 
       if (wantsJson) {
         res.json({ redirect_to: callbackUrl });
@@ -724,10 +756,26 @@ export class OAuthServer {
       const body = req.body as Record<string, string>;
       const { grant_type, client_id } = body;
 
+      const auditToken = (
+        event: 'oauth.token.issue' | 'oauth.token.refresh',
+        outcome: 'success' | 'failure',
+        fields: { reason?: string; client_id?: string; user_id?: string } = {}
+      ): void => {
+        res.locals.auditLogged = true;
+        auditLog.logRequest(req, event, {
+          outcome,
+          grant_type,
+          client_id: fields.client_id ?? client_id,
+          user_id: fields.user_id,
+          reason: fields.reason,
+        });
+      };
+
       // ── Refresh Token grant (RFC 6749 §6) ──────────────────────────────────
       if (grant_type === 'refresh_token') {
         const { refresh_token } = body;
         if (!refresh_token) {
+          auditToken('oauth.token.refresh', 'failure', { reason: 'missing_refresh_token' });
           res
             .status(400)
             .json({ error: 'invalid_request', error_description: 'refresh_token required' });
@@ -735,6 +783,7 @@ export class OAuthServer {
         }
         const rt = this.consumeRefreshToken(refresh_token);
         if (!rt) {
+          auditToken('oauth.token.refresh', 'failure', { reason: 'invalid_refresh_token' });
           res.status(400).json({
             error: 'invalid_grant',
             error_description: 'Refresh token invalid or expired',
@@ -742,6 +791,7 @@ export class OAuthServer {
           return;
         }
         if (client_id && rt.clientId !== client_id) {
+          auditToken('oauth.token.refresh', 'failure', { reason: 'client_id_mismatch' });
           res.status(400).json({ error: 'invalid_grant', error_description: 'client_id mismatch' });
           return;
         }
@@ -757,7 +807,10 @@ export class OAuthServer {
           scopes: rt.scopes,
           ...this.withCredentialId(rt.credentialId),
         });
-        console.log('[TOKEN] refresh — new tokens issued');
+        auditToken('oauth.token.refresh', 'success', {
+          client_id: rt.clientId,
+          user_id: rt.userId,
+        });
         res.json({
           access_token: newAccess.token,
           token_type: 'Bearer',
@@ -771,6 +824,7 @@ export class OAuthServer {
 
       // ── Authorization Code grant (RFC 6749 §4.1) ───────────────────────────
       if (grant_type !== 'authorization_code') {
+        auditToken('oauth.token.issue', 'failure', { reason: 'unsupported_grant_type' });
         res.status(400).json({ error: 'unsupported_grant_type' });
         return;
       }
@@ -778,12 +832,14 @@ export class OAuthServer {
       const { code, redirect_uri, code_verifier } = body;
 
       if (!code) {
+        auditToken('oauth.token.issue', 'failure', { reason: 'missing_code' });
         res.status(400).json({ error: 'invalid_request', error_description: 'code required' });
         return;
       }
 
       const authCode = this.consumeAuthorizationCode(code);
       if (!authCode) {
+        auditToken('oauth.token.issue', 'failure', { reason: 'invalid_code' });
         res
           .status(400)
           .json({ error: 'invalid_grant', error_description: 'Code invalid or expired' });
@@ -792,12 +848,14 @@ export class OAuthServer {
 
       // Only check client_id if provided — public clients (auth method: none) may omit it
       if (client_id && authCode.clientId !== client_id) {
+        auditToken('oauth.token.issue', 'failure', { reason: 'client_id_mismatch' });
         res.status(400).json({ error: 'invalid_grant', error_description: 'client_id mismatch' });
         return;
       }
 
       // PKCE verification (required)
       if (!code_verifier) {
+        auditToken('oauth.token.issue', 'failure', { reason: 'missing_code_verifier' });
         res
           .status(400)
           .json({ error: 'invalid_grant', error_description: 'code_verifier required' });
@@ -806,6 +864,7 @@ export class OAuthServer {
 
       const valid = this.verifyCodeChallenge(code_verifier, authCode.codeChallenge, 'S256');
       if (!valid) {
+        auditToken('oauth.token.issue', 'failure', { reason: 'pkce_failed' });
         res
           .status(400)
           .json({ error: 'invalid_grant', error_description: 'PKCE verification failed' });
@@ -813,6 +872,7 @@ export class OAuthServer {
       }
 
       if (redirect_uri && authCode.redirectUri && authCode.redirectUri !== redirect_uri) {
+        auditToken('oauth.token.issue', 'failure', { reason: 'redirect_uri_mismatch' });
         res
           .status(400)
           .json({ error: 'invalid_grant', error_description: 'redirect_uri mismatch' });
@@ -832,7 +892,10 @@ export class OAuthServer {
         ...this.withCredentialId(authCode.credentialId),
       });
 
-      console.log('[TOKEN] success — tokens issued');
+      auditToken('oauth.token.issue', 'success', {
+        client_id: authCode.clientId,
+        user_id: authCode.userId,
+      });
       res.json({
         access_token: accessToken.token,
         token_type: 'Bearer',
@@ -860,6 +923,11 @@ export class OAuthServer {
           this.revokeRefreshToken(token);
         }
       }
+      auditLog.logRequest(req, 'oauth.token.revoke', {
+        outcome: token ? 'success' : 'failure',
+        reason: token ? undefined : 'missing_token',
+        token_type_hint,
+      });
       // RFC 7009: always respond 200 regardless of whether token existed
       res.status(200).end();
     });
