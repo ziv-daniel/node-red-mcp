@@ -72,6 +72,71 @@ async function checkLogin(
   return 'unreachable';
 }
 
+type Attempt = Promise<NodeRedLoginResult | 'rejected'>;
+
+/** An API token, sent as a Bearer token. */
+async function tryBearer(http: AxiosInstance, baseUrl: string, token: string): Attempt {
+  const result = await checkLogin(http, baseUrl, `Bearer ${token}`);
+  if (result === 'unreachable') return { ok: false, reason: 'nodered_unreachable' };
+  if (result === 'rejected') return 'rejected';
+  return {
+    ok: true,
+    credentials: { url: baseUrl, authType: 'bearer', token },
+    userId: 'api-token',
+  };
+}
+
+/** Username + password as HTTP Basic auth (reverse proxy in front of Node-RED). */
+async function tryBasic(
+  http: AxiosInstance,
+  baseUrl: string,
+  username: string,
+  password: string
+): Attempt {
+  const basic = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
+  const result = await checkLogin(http, baseUrl, basic);
+  if (result === 'unreachable') return { ok: false, reason: 'nodered_unreachable' };
+  if (result === 'rejected') return 'rejected';
+  return {
+    ok: true,
+    credentials: { url: baseUrl, authType: 'basic', username, password },
+    userId: username,
+  };
+}
+
+/** Username + password through Node-RED's own adminAuth password grant. */
+async function tryAdminAuth(
+  http: AxiosInstance,
+  baseUrl: string,
+  username: string,
+  password: string
+): Attempt {
+  const tokenRes = await http.post(
+    `${baseUrl}/auth/token`,
+    new URLSearchParams({
+      client_id: 'node-red-admin',
+      grant_type: 'password',
+      scope: '*',
+      username,
+      password,
+    }).toString(),
+    { headers: { 'Content-Type': 'application/x-www-form-urlencoded' } }
+  );
+  const body = tokenRes.data as { access_token?: unknown; expires_in?: unknown } | undefined;
+  const token = typeof body?.access_token === 'string' ? body.access_token : '';
+  if (tokenRes.status !== 200 || !token) return 'rejected';
+  const result = await checkLogin(http, baseUrl, `Bearer ${token}`);
+  if (result === 'unreachable') return { ok: false, reason: 'nodered_unreachable' };
+  if (result === 'rejected') return 'rejected';
+  const expiresIn = typeof body?.expires_in === 'number' ? body.expires_in : undefined;
+  return {
+    ok: true,
+    credentials: { url: baseUrl, authType: 'bearer', token },
+    userId: username,
+    expiresAt: expiresIn ? Date.now() + expiresIn * 1000 : undefined,
+  };
+}
+
 async function loginToNodeRed(input: NodeRedLoginInput): Promise<NodeRedLoginResult> {
   const username = input.username?.trim() ?? '';
   const password = input.password ?? '';
@@ -94,58 +159,20 @@ async function loginToNodeRed(input: NodeRedLoginInput): Promise<NodeRedLoginRes
       return { ok: false, reason: 'nodered_unreachable' };
     }
 
-    if (apiToken) {
-      const result = await checkLogin(http, baseUrl, `Bearer ${apiToken}`);
-      if (result === 'ok') {
-        return {
-          ok: true,
-          credentials: { url: baseUrl, authType: 'bearer', token: apiToken },
-          userId: 'api-token',
-        };
-      }
-      return {
-        ok: false,
-        reason: result === 'rejected' ? 'invalid_credentials' : 'nodered_unreachable',
-      };
-    }
-
-    // Username + password as HTTP Basic auth (reverse proxy in front of Node-RED)
-    const basic = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
-    const basicResult = await checkLogin(http, baseUrl, basic);
-    if (basicResult === 'ok') {
-      return {
-        ok: true,
-        credentials: { url: baseUrl, authType: 'basic', username, password },
-        userId: username,
-      };
-    }
-    if (basicResult === 'unreachable') return { ok: false, reason: 'nodered_unreachable' };
-
-    // Username + password through Node-RED's own adminAuth
-    const tokenRes = await http.post(
-      `${baseUrl}/auth/token`,
-      new URLSearchParams({
-        client_id: 'node-red-admin',
-        grant_type: 'password',
-        scope: '*',
-        username,
-        password,
-      }).toString(),
-      { headers: { 'Content-Type': 'application/x-www-form-urlencoded' } }
-    );
-    const body = tokenRes.data as { access_token?: unknown; expires_in?: unknown } | undefined;
-    if (tokenRes.status === 200 && typeof body?.access_token === 'string' && body.access_token) {
-      const token = body.access_token;
-      if ((await checkLogin(http, baseUrl, `Bearer ${token}`)) !== 'ok') {
-        return { ok: false, reason: 'invalid_credentials' };
-      }
-      const expiresIn = typeof body.expires_in === 'number' ? body.expires_in : undefined;
-      return {
-        ok: true,
-        credentials: { url: baseUrl, authType: 'bearer', token },
-        userId: username,
-        expiresAt: expiresIn ? Date.now() + expiresIn * 1000 : undefined,
-      };
+    // Every way in is checked live by Node-RED itself; whichever login the
+    // person entered is tried in a fixed order and the first that works wins.
+    const attempts: (() => Promise<NodeRedLoginResult | 'rejected'>)[] = [
+      ...[apiToken].filter(Boolean).map(token => () => tryBearer(http, baseUrl, token)),
+      ...[username && password ? { username, password } : null]
+        .filter((login): login is { username: string; password: string } => login !== null)
+        .flatMap(login => [
+          () => tryBasic(http, baseUrl, login.username, login.password),
+          () => tryAdminAuth(http, baseUrl, login.username, login.password),
+        ]),
+    ];
+    for (const attempt of attempts) {
+      const result = await attempt();
+      if (result !== 'rejected') return result;
     }
     return { ok: false, reason: 'invalid_credentials' };
   } catch {

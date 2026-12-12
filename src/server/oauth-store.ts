@@ -118,8 +118,9 @@ export class OAuthStateFile {
       const tmp = `${this.file}.${process.pid}.tmp`;
       writeFileSync(tmp, payload, { mode: 0o600 });
       renameSync(tmp, this.file);
-    } catch (error) {
-      this.warn(`could not write ${this.file} (${(error as Error).message})`);
+    } catch {
+      // No error details: they could echo part of what was being written.
+      this.warn(`could not write ${this.file}`);
     }
   }
 }
