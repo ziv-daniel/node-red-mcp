@@ -9,6 +9,7 @@ import helmet from 'helmet';
 
 import { NodeRedEventListener } from '../services/nodered-event-listener.js';
 import type { ApiResponse } from '../types/mcp-extensions.js';
+import { auditLog, auditPath } from '../utils/audit-log.js';
 import {
   authenticate,
   authenticateAPIKey,
@@ -212,11 +213,97 @@ export class ExpressApp {
   };
 
   /**
+   * Which auth scheme a request tried, without any of its values.
+   */
+  private static authMethodOf(req: Request): string {
+    if (req.headers['x-api-key']) return 'api_key';
+    const auth = req.headers.authorization;
+    if (!auth) return 'none';
+    if (auth.startsWith('Bearer ')) return 'bearer';
+    if (auth.startsWith('Basic ')) return 'basic';
+    return 'other';
+  }
+
+  /**
+   * Who is calling, for the audit log: OAuth client and user, or the user of
+   * an API key, Basic or JWT login. Never includes the token itself.
+   */
+  private auditIdentity(req: Request): {
+    client_id?: string;
+    user_id?: string;
+    auth_method: string;
+  } {
+    const authMethod = ExpressApp.authMethodOf(req);
+    const auth = req.headers.authorization;
+    if (auth?.startsWith('Bearer ')) {
+      const tokenData = this.oauthServer.validateToken(auth.slice(7));
+      if (tokenData) {
+        return { client_id: tokenData.clientId, user_id: tokenData.userId, auth_method: 'oauth' };
+      }
+    }
+    const userId = (req as AuthRequest).auth?.userId;
+    return { ...(userId ? { user_id: userId } : {}), auth_method: authMethod };
+  }
+
+  /**
+   * Run an MCP tool and write one audit event with its outcome. Tool
+   * arguments and results are never logged.
+   */
+  private async auditedToolCall(
+    req: Request,
+    name: string,
+    args: Record<string, unknown>,
+    nodeRedCredentials?: Parameters<McpNodeRedServer['callToolPublic']>[2]
+  ): Promise<unknown> {
+    const started = Date.now();
+    const identity = this.auditIdentity(req);
+    try {
+      const result: unknown = await this.mcpServer.callToolPublic(name, args, nodeRedCredentials);
+      const isError =
+        typeof result === 'object' &&
+        result !== null &&
+        (result as { isError?: unknown }).isError === true;
+      auditLog.logRequest(req, 'mcp.tool_call', {
+        outcome: isError ? 'failure' : 'success',
+        reason: isError ? 'tool_error' : undefined,
+        tool: name,
+        ...identity,
+        duration_ms: Date.now() - started,
+      });
+      return result;
+    } catch (error) {
+      auditLog.logRequest(req, 'mcp.tool_call', {
+        outcome: 'failure',
+        reason: error instanceof Error ? error.name : 'error',
+        tool: name,
+        ...identity,
+        duration_ms: Date.now() - started,
+      });
+      throw error;
+    }
+  }
+
+  /**
    * Setup Express middleware
    */
   private setupMiddleware(): void {
     // Request ID middleware
     this.app.use(requestIdMiddleware);
+
+    // Audit every 401 that a more specific audit event didn't already cover
+    this.app.use((req: Request, res: Response, next: NextFunction) => {
+      res.on('finish', () => {
+        if (res.statusCode !== 401 || res.locals.auditLogged) return;
+        auditLog.logRequest(req, 'http.unauthorized', {
+          outcome: 'failure',
+          http_status: 401,
+          method: req.method,
+          path: auditPath(req),
+          auth_method: ExpressApp.authMethodOf(req),
+        });
+      });
+      next();
+    });
 
     // Security middleware
     if (this.config.helmet) {
@@ -500,7 +587,8 @@ export class ExpressApp {
 
             case 'tools/call':
               if (!params?.name) throw new Error('Tool name required');
-              result = await this.mcpServer.callToolPublic(
+              result = await this.auditedToolCall(
+                req,
                 params.name as string,
                 (params.arguments as Record<string, unknown>) || {},
                 nodeRedCredentials ?? undefined
@@ -898,7 +986,7 @@ export class ExpressApp {
               if (!params?.name) {
                 throw new Error('Tool name is required');
               }
-              result = await this.mcpServer.callToolPublic(params.name, params.arguments || {});
+              result = await this.auditedToolCall(req, params.name, params.arguments || {});
               break;
 
             case 'resources/list':
@@ -995,7 +1083,7 @@ export class ExpressApp {
               if (!params?.name) {
                 throw new Error('Tool name is required');
               }
-              result = await this.mcpServer.callToolPublic(params.name, params.arguments || {});
+              result = await this.auditedToolCall(req, params.name, params.arguments || {});
               break;
 
             case 'resources/list':
