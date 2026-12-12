@@ -4,9 +4,8 @@
  * Required for Claude.ai web connector integration
  */
 
-import { createHash, randomBytes, timingSafeEqual } from 'crypto';
+import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'crypto';
 
-import axios from 'axios';
 import type { Request, Response, Router } from 'express';
 import { Router as createRouter } from 'express';
 
@@ -79,10 +78,17 @@ export function getOwnerSecret(): string | null {
   return secret;
 }
 
-/** Constant-time comparison (hashing first so differing lengths leak nothing). */
+// Per-process salt: derived keys are compared in memory only and never stored.
+const OWNER_SECRET_SALT = randomBytes(16);
+
+/**
+ * Constant-time comparison. Both values are run through scrypt first, so the
+ * buffers always have the same length (no length leak) and each guess costs
+ * real CPU time, which slows brute force on top of the lockout.
+ */
 export function ownerSecretMatches(candidate: string, expected: string): boolean {
-  const a = createHash('sha256').update(candidate, 'utf8').digest();
-  const b = createHash('sha256').update(expected, 'utf8').digest();
+  const a = scryptSync(candidate, OWNER_SECRET_SALT, 32);
+  const b = scryptSync(expected, OWNER_SECRET_SALT, 32);
   return timingSafeEqual(a, b);
 }
 
@@ -410,7 +416,7 @@ export class OAuthServer {
         .replace(/'/g, '&#x27;');
 
     // GET /authorize — show the owner sign-in form
-    const handleAuthorizeGet = async (req: Request, res: Response): Promise<void> => {
+    const handleAuthorizeGet = (req: Request, res: Response): void => {
       const {
         client_id,
         redirect_uri,
@@ -444,30 +450,16 @@ export class OAuthServer {
           this.clients.set(client_id, newClient);
           client = newClient;
         } else if (isLocalDevUrl(client_id)) {
-          // Development only: fetch the local metadata document
-          try {
-            const metaResp = await axios.get<{
-              redirect_uris?: string[];
-              client_name?: string;
-              scope?: string;
-            }>(client_id, { timeout: 5000 });
-            const meta = metaResp.data;
-            const redirectUris = (meta.redirect_uris ?? []).filter(isAllowedRedirectUri);
-            const newClient: OAuthClient = {
-              clientId: client_id,
-              redirectUris,
-              name: meta.client_name ?? client_id,
-              scopes: (meta.scope ?? 'mcp:read mcp:write mcp:admin').split(' '),
-            };
-            this.clients.set(client_id, newClient);
-            client = newClient;
-          } catch {
-            res.status(400).json({
-              error: 'invalid_client',
-              error_description: 'Could not fetch client metadata document',
-            });
-            return;
-          }
+          // Development only (never in production). No metadata fetch: the
+          // redirect_uri is validated by isAllowedRedirectUri below.
+          const newClient: OAuthClient = {
+            clientId: client_id,
+            redirectUris: [],
+            name: client_id,
+            scopes: ['mcp:read', 'mcp:write', 'mcp:admin'],
+          };
+          this.clients.set(client_id, newClient);
+          client = newClient;
         } else {
           console.warn(`[AUTH GET] rejected unknown client_id=${logValue(client_id)}`);
           res.status(400).json({ error: 'invalid_client', error_description: 'Unknown client_id' });
@@ -600,7 +592,7 @@ export class OAuthServer {
     // POST /authorize — check the owner secret and issue an auth code.
     // The code carries no Node-RED credentials: the MCP server always talks to
     // the Node-RED instance configured in its own environment (NODERED_URL).
-    const handleAuthorizePost = async (req: Request, res: Response): Promise<void> => {
+    const handleAuthorizePost = (req: Request, res: Response): void => {
       // OAuth params may arrive via hidden form fields (body) or query string — check both
       const merged = {
         ...(req.query as Record<string, string>),
