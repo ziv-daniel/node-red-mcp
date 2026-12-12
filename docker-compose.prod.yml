@@ -26,15 +26,13 @@ services:
 
       # Node-RED — running as HA add-on
       NODERED_URL: ${NODERED_URL}
-      NODERED_SKIP_CREDENTIAL_VALIDATION: 'true'
 
       # OAuth / public URL (used in discovery metadata + redirect URIs)
       PUBLIC_URL: ${PUBLIC_URL:-https://mcp.danielshaprvt.work}
 
       # Security
+      # Also encrypts the saved Claude.ai sign-ins in /app/data
       JWT_SECRET: ${JWT_SECRET}
-      # Owner passphrase for the OAuth sign-in page (min 16 chars). Unset = sign-in refused.
-      OAUTH_OWNER_SECRET: ${OAUTH_OWNER_SECRET}
 
       # Logging
       LOG_LEVEL: ${LOG_LEVEL:-info}

@@ -494,7 +494,9 @@ export class ExpressApp {
           }
           const token = auth.slice(7);
           const tokenData = this.oauthServer.validateToken(token);
-          if (!tokenData) {
+          // A token must carry the Node-RED login it was issued for; without
+          // one, tool calls would fall back to the server's own credentials.
+          if (!tokenData?.credentialId) {
             const resourceUrl =
               process.env.PUBLIC_URL || `http://${this.config.host}:${this.config.port}`;
             res.setHeader(

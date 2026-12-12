@@ -19,6 +19,8 @@ import { URL } from 'url';
 
 export interface MockClaudeClientConfig {
   baseUrl: string; // e.g. http://localhost:3000
+  noderedUsername?: string; // Node-RED login used on the sign-in page
+  noderedPassword?: string;
 }
 
 export interface ClaudeConnectionResult {
@@ -107,7 +109,10 @@ export class MockClaudeClient {
   private clientId?: string;
   private redirectUri: string;
 
+  private readonly config: MockClaudeClientConfig;
+
   constructor(config: MockClaudeClientConfig) {
+    this.config = config;
     this.baseUrl = config.baseUrl.replace(/\/$/, '');
     this.redirectUri = `${this.baseUrl}/oauth/callback`; // local loopback for tests
   }
@@ -192,10 +197,11 @@ export class MockClaudeClient {
         // Direct redirect (legacy/auto-approve)
         location = authGet.headers['location'] as string;
       } else if (authGet.status === 200) {
-        // HTML form — POST the owner secret (the server must run with the same OAUTH_OWNER_SECRET)
+        // HTML form — sign in with the Node-RED login given in the client config
         const authorizePostUrl = new URL(authorizeUrl);
         const formBody = new URLSearchParams({
-          owner_secret: process.env.OAUTH_OWNER_SECRET ?? '',
+          username: this.config.noderedUsername ?? '',
+          password: this.config.noderedPassword ?? '',
         });
         const authPost = await request(
           `${authorizePostUrl.origin}${authorizePostUrl.pathname}${authorizePostUrl.search}`,

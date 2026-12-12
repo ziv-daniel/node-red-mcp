@@ -6,6 +6,7 @@ yarn-error.log*
 .pnpm-debug.log*
 
 # Runtime data
+/data/
 pids
 *.pid
 *.seed

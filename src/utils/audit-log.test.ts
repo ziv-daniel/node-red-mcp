@@ -63,7 +63,7 @@ describe('AuditLogger', () => {
       outcome: 'failure',
       password: 'hunter2-should-not-appear',
       token: 'tok-should-not-appear',
-      owner_secret: 'secret-should-not-appear',
+      api_token: 'secret-should-not-appear',
     } as unknown as Parameters<AuditLogger['log']>[1];
     logger.log('oauth.authorize', fields);
     expect(lines).toHaveLength(1);

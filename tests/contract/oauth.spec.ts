@@ -21,6 +21,24 @@ function makeCodeChallenge(verifier: string): string {
   return createHash('sha256').update(verifier).digest('base64url');
 }
 
+// Every token carries the Node-RED login it was issued for.
+const NR_LOGIN = {
+  url: 'https://nodered.test',
+  authType: 'bearer' as const,
+  token: 'test-nodered-token',
+};
+
+/** A stored Node-RED login, as sign-in leaves behind for refresh tokens. */
+function loginId(server: OAuthServer): string {
+  const { credentialId } = server.createAccessToken({
+    clientId: 'login',
+    userId: 'login',
+    scopes: [],
+    nodeRedCredentials: NR_LOGIN,
+  });
+  return credentialId!;
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 describe('OAuthServer', () => {
@@ -142,6 +160,7 @@ describe('OAuthServer', () => {
   describe('Access Token', () => {
     it('creates a valid token', () => {
       const token = server.createAccessToken({
+        nodeRedCredentials: NR_LOGIN,
         clientId: 'c1',
         userId: 'u1',
         scopes: ['mcp:read'],
@@ -152,6 +171,7 @@ describe('OAuthServer', () => {
 
     it('validates a created token', () => {
       const { token } = server.createAccessToken({
+        nodeRedCredentials: NR_LOGIN,
         clientId: 'c1',
         userId: 'u1',
         scopes: ['mcp:read'],
@@ -164,9 +184,24 @@ describe('OAuthServer', () => {
       expect(server.validateToken('bad-token')).toBeNull();
     });
 
+    it('refuses a token that carries no Node-RED login', () => {
+      const { token } = server.createAccessToken({ clientId: 'c1', userId: 'u1', scopes: [] });
+      expect(server.validateToken(token)).toBeNull();
+    });
+
     it('each token is unique', () => {
-      const a = server.createAccessToken({ clientId: 'c1', userId: 'u1', scopes: [] });
-      const b = server.createAccessToken({ clientId: 'c1', userId: 'u1', scopes: [] });
+      const a = server.createAccessToken({
+        nodeRedCredentials: NR_LOGIN,
+        clientId: 'c1',
+        userId: 'u1',
+        scopes: [],
+      });
+      const b = server.createAccessToken({
+        nodeRedCredentials: NR_LOGIN,
+        clientId: 'c1',
+        userId: 'u1',
+        scopes: [],
+      });
       expect(a.token).not.toBe(b.token);
     });
   });
@@ -176,6 +211,7 @@ describe('OAuthServer', () => {
   describe('Token Revocation (RFC 7009)', () => {
     it('revoked token is immediately invalid', () => {
       const { token } = server.createAccessToken({
+        nodeRedCredentials: NR_LOGIN,
         clientId: 'c1',
         userId: 'u1',
         scopes: ['mcp:read'],
@@ -191,8 +227,18 @@ describe('OAuthServer', () => {
     });
 
     it('revoking one token does not affect others', () => {
-      const a = server.createAccessToken({ clientId: 'c1', userId: 'u1', scopes: [] });
-      const b = server.createAccessToken({ clientId: 'c1', userId: 'u2', scopes: [] });
+      const a = server.createAccessToken({
+        nodeRedCredentials: NR_LOGIN,
+        clientId: 'c1',
+        userId: 'u1',
+        scopes: [],
+      });
+      const b = server.createAccessToken({
+        nodeRedCredentials: NR_LOGIN,
+        clientId: 'c1',
+        userId: 'u2',
+        scopes: [],
+      });
 
       server.revokeToken(a.token);
 
@@ -205,13 +251,28 @@ describe('OAuthServer', () => {
 
   describe('Refresh Token', () => {
     it('creates a unique token each time', () => {
-      const a = server.createRefreshToken({ clientId: 'c1', userId: 'u1', scopes: ['mcp:read'] });
-      const b = server.createRefreshToken({ clientId: 'c1', userId: 'u1', scopes: ['mcp:read'] });
+      const a = server.createRefreshToken({
+        credentialId: loginId(server),
+        clientId: 'c1',
+        userId: 'u1',
+        scopes: ['mcp:read'],
+      });
+      const b = server.createRefreshToken({
+        credentialId: loginId(server),
+        clientId: 'c1',
+        userId: 'u1',
+        scopes: ['mcp:read'],
+      });
       expect(a.token).not.toBe(b.token);
     });
 
     it('consumeRefreshToken is single-use', () => {
-      const { token } = server.createRefreshToken({ clientId: 'c1', userId: 'u1', scopes: [] });
+      const { token } = server.createRefreshToken({
+        credentialId: loginId(server),
+        clientId: 'c1',
+        userId: 'u1',
+        scopes: [],
+      });
       expect(server.consumeRefreshToken(token)).not.toBeNull();
       expect(server.consumeRefreshToken(token)).toBeNull();
     });
@@ -221,7 +282,12 @@ describe('OAuthServer', () => {
     });
 
     it('revokeRefreshToken invalidates the token', () => {
-      const { token } = server.createRefreshToken({ clientId: 'c1', userId: 'u1', scopes: [] });
+      const { token } = server.createRefreshToken({
+        credentialId: loginId(server),
+        clientId: 'c1',
+        userId: 'u1',
+        scopes: [],
+      });
       server.revokeRefreshToken(token);
       expect(server.consumeRefreshToken(token)).toBeNull();
     });
@@ -258,7 +324,12 @@ describe('OAuthServer', () => {
     });
 
     it('issues new access + refresh tokens and invalidates old refresh token', async () => {
-      const rt = server.createRefreshToken({ clientId: 'c1', userId: 'u1', scopes: ['mcp:read'] });
+      const rt = server.createRefreshToken({
+        credentialId: loginId(server),
+        clientId: 'c1',
+        userId: 'u1',
+        scopes: ['mcp:read'],
+      });
 
       const res = await request(app)
         .post('/token')
@@ -297,7 +368,12 @@ describe('OAuthServer', () => {
     });
 
     it('returns invalid_grant on client_id mismatch', async () => {
-      const rt = server.createRefreshToken({ clientId: 'c1', userId: 'u1', scopes: [] });
+      const rt = server.createRefreshToken({
+        credentialId: loginId(server),
+        clientId: 'c1',
+        userId: 'u1',
+        scopes: [],
+      });
 
       const res = await request(app)
         .post('/token')
@@ -312,6 +388,7 @@ describe('OAuthServer', () => {
       const verifier = randomBytes(32).toString('base64url');
       const challenge = createHash('sha256').update(verifier).digest('base64url');
       const { code } = server.createAuthorizationCode({
+        nodeRedCredentials: NR_LOGIN,
         clientId: 'c1',
         redirectUri: 'https://claude.ai/oauth/callback',
         userId: 'u1',
@@ -353,8 +430,18 @@ describe('OAuthServer', () => {
     });
 
     it('hint=refresh_token revokes only the refresh token', async () => {
-      const at = server.createAccessToken({ clientId: 'c1', userId: 'u1', scopes: [] });
-      const rt = server.createRefreshToken({ clientId: 'c1', userId: 'u1', scopes: [] });
+      const at = server.createAccessToken({
+        nodeRedCredentials: NR_LOGIN,
+        clientId: 'c1',
+        userId: 'u1',
+        scopes: [],
+      });
+      const rt = server.createRefreshToken({
+        credentialId: loginId(server),
+        clientId: 'c1',
+        userId: 'u1',
+        scopes: [],
+      });
 
       await request(app)
         .post('/oauth/revoke')
@@ -366,8 +453,18 @@ describe('OAuthServer', () => {
     });
 
     it('hint=access_token revokes only the access token', async () => {
-      const at = server.createAccessToken({ clientId: 'c1', userId: 'u1', scopes: [] });
-      const rt = server.createRefreshToken({ clientId: 'c1', userId: 'u1', scopes: [] });
+      const at = server.createAccessToken({
+        nodeRedCredentials: NR_LOGIN,
+        clientId: 'c1',
+        userId: 'u1',
+        scopes: [],
+      });
+      const rt = server.createRefreshToken({
+        credentialId: loginId(server),
+        clientId: 'c1',
+        userId: 'u1',
+        scopes: [],
+      });
 
       await request(app)
         .post('/oauth/revoke')
@@ -379,7 +476,12 @@ describe('OAuthServer', () => {
     });
 
     it('no hint tries both token stores', async () => {
-      const at = server.createAccessToken({ clientId: 'c1', userId: 'u1', scopes: [] });
+      const at = server.createAccessToken({
+        nodeRedCredentials: NR_LOGIN,
+        clientId: 'c1',
+        userId: 'u1',
+        scopes: [],
+      });
 
       const res = await request(app).post('/oauth/revoke').type('form').send({ token: at.token });
 
@@ -431,6 +533,7 @@ describe('OAuthServer', () => {
 
       // Step 3: Issue access token
       const accessToken = server.createAccessToken({
+        nodeRedCredentials: NR_LOGIN,
         clientId: authCode!.clientId,
         userId: authCode!.userId,
         scopes: authCode!.scopes,

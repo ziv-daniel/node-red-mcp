@@ -4,7 +4,7 @@
  * Required for Claude.ai web connector integration
  */
 
-import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'crypto';
+import { createHash, randomBytes } from 'crypto';
 
 import type { Request, Response, Router } from 'express';
 import { Router as createRouter } from 'express';
@@ -19,13 +19,16 @@ import type {
 } from '../types/oauth.js';
 import { auditLog, auditOrigin } from '../utils/audit-log.js';
 
+import { nodeRedAuth, type NodeRedLoginFailure } from './nodered-login.js';
+import { OAuthStateFile, resolveStoreFile, type StoredCredential } from './oauth-store.js';
+
 const TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour
 const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const CODE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
-// Owner gate: an authorization code is only issued to someone who knows
-// OAUTH_OWNER_SECRET. Without it (or with a weak one) every sign-in is refused.
-const MIN_OWNER_SECRET_LENGTH = 16;
+// Sign-in: an authorization code is only issued after a live check of the
+// person's own login against the configured Node-RED instance. Repeated wrong
+// logins from one IP are locked out for a while.
 const MAX_FAILED_ATTEMPTS = 5;
 const FAILED_ATTEMPT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
 
@@ -69,47 +72,66 @@ function isAllowedRedirectUri(uri: string): boolean {
   return isTrustedClaudeUrl(uri) || isLocalDevUrl(uri);
 }
 
-/**
- * Returns the configured owner secret, or null when sign-in must be refused
- * (variable unset or shorter than MIN_OWNER_SECRET_LENGTH).
- */
-export function getOwnerSecret(): string | null {
-  const secret = process.env.OAUTH_OWNER_SECRET?.trim();
-  if (!secret || secret.length < MIN_OWNER_SECRET_LENGTH) return null;
-  return secret;
-}
-
-// Per-process salt: derived keys are compared in memory only and never stored.
-const OWNER_SECRET_SALT = randomBytes(16);
-
-/**
- * Constant-time comparison. Both values are run through scrypt first, so the
- * buffers always have the same length (no length leak) and each guess costs
- * real CPU time, which slows brute force on top of the lockout.
- */
-export function ownerSecretMatches(candidate: string, expected: string): boolean {
-  const a = scryptSync(candidate, OWNER_SECRET_SALT, 32);
-  const b = scryptSync(expected, OWNER_SECRET_SALT, 32);
-  return timingSafeEqual(a, b);
-}
-
 export class OAuthServer {
   private clients = new Map<string, OAuthClient>();
   private codes = new Map<string, AuthorizationCode>();
   private tokens = new Map<string, AccessToken>();
   private refreshTokens = new Map<string, RefreshToken>();
-  private credentialStore = new Map<
-    string,
-    { credentials: NodeRedCredentials; expiresAt: number }
-  >();
+  private credentialStore = new Map<string, StoredCredential>();
   private failedAttempts = new Map<string, { count: number; windowStart: number }>();
   private cleanupInterval: NodeJS.Timeout;
+  private stateFile: OAuthStateFile | null;
+  private persistTimer: NodeJS.Timeout | null = null;
 
-  constructor() {
+  /**
+   * @param options.storeFile where sign-ins are kept across restarts; null keeps
+   *   them in memory only. Defaults to OAUTH_STORE_FILE or ./data/oauth-store.json.
+   */
+  constructor(options: { storeFile?: string | null } = {}) {
+    const file = options.storeFile === undefined ? resolveStoreFile() : options.storeFile;
+    this.stateFile = file ? new OAuthStateFile(file) : null;
+    this.restoreState();
     this.registerDefaultClients();
     // Purge expired tokens and codes every 10 minutes
     this.cleanupInterval = setInterval(() => this.cleanup(), 10 * 60 * 1000);
     this.cleanupInterval.unref();
+  }
+
+  // ── Persistence ──────────────────────────────────────────────────────────
+
+  private restoreState(): void {
+    const state = this.stateFile?.load();
+    if (!state) return;
+    const now = Date.now();
+    for (const [k, v] of state.clients) this.clients.set(k, v);
+    for (const [k, v] of state.credentials) {
+      if (v.expiresAt > now) this.credentialStore.set(k, v);
+    }
+    for (const [k, v] of state.tokens) {
+      if (v.expiresAt > now) this.tokens.set(k, v);
+    }
+    for (const [k, v] of state.refreshTokens) {
+      if (v.expiresAt > now) this.refreshTokens.set(k, v);
+    }
+  }
+
+  /** Write the sign-in state soon; several changes in a row cause one write. */
+  private persist(): void {
+    if (!this.stateFile?.enabled || this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      this.flushState();
+    }, 200);
+    this.persistTimer.unref();
+  }
+
+  private flushState(): void {
+    this.stateFile?.save({
+      clients: [...this.clients],
+      tokens: [...this.tokens],
+      refreshTokens: [...this.refreshTokens],
+      credentials: [...this.credentialStore],
+    });
   }
 
   private cleanup(): void {
@@ -129,9 +151,10 @@ export class OAuthServer {
     for (const [k, v] of this.failedAttempts) {
       if (now - v.windowStart > FAILED_ATTEMPT_WINDOW_MS) this.failedAttempts.delete(k);
     }
+    this.persist();
   }
 
-  // ── Owner gate brute-force protection ────────────────────────────────────
+  // ── Sign-in brute-force protection ────────────────────────────────────
 
   isLockedOut(key: string): boolean {
     const entry = this.failedAttempts.get(key);
@@ -157,13 +180,27 @@ export class OAuthServer {
     this.failedAttempts.delete(key);
   }
 
-  private storeCredentials(credentials: NodeRedCredentials): string {
+  /**
+   * Keep a Node-RED login server-side and return its id. It lasts as long as
+   * the refresh token (each refresh extends it), but never past `maxExpiresAt`
+   * when Node-RED itself gave the login an end date.
+   */
+  private storeCredentials(credentials: NodeRedCredentials, maxExpiresAt?: number): string {
     const credentialId = randomBytes(20).toString('hex');
+    const expiresAt = Math.min(Date.now() + REFRESH_TOKEN_TTL_MS, maxExpiresAt ?? Infinity);
     this.credentialStore.set(credentialId, {
       credentials,
-      expiresAt: Date.now() + TOKEN_TTL_MS * 2,
+      expiresAt,
+      ...(maxExpiresAt !== undefined && { maxExpiresAt }),
     });
+    this.persist();
     return credentialId;
+  }
+
+  private extendCredentials(credentialId: string): void {
+    const entry = this.credentialStore.get(credentialId);
+    if (!entry) return;
+    entry.expiresAt = Math.min(Date.now() + REFRESH_TOKEN_TTL_MS, entry.maxExpiresAt ?? Infinity);
   }
 
   private retrieveCredentials(credentialId: string): NodeRedCredentials | null {
@@ -171,6 +208,7 @@ export class OAuthServer {
     if (!entry) return null;
     if (Date.now() > entry.expiresAt) {
       this.credentialStore.delete(credentialId);
+      this.persist();
       return null;
     }
     return entry.credentials;
@@ -182,6 +220,11 @@ export class OAuthServer {
 
   destroy(): void {
     clearInterval(this.cleanupInterval);
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+      this.flushState();
+    }
   }
 
   /**
@@ -217,6 +260,7 @@ export class OAuthServer {
     const clientId = randomBytes(16).toString('hex');
     const full: OAuthClient = { ...client, clientId };
     this.clients.set(clientId, full);
+    this.persist();
     return full;
   }
 
@@ -229,10 +273,13 @@ export class OAuthServer {
   createAuthorizationCode(
     params: Omit<AuthorizationCode, 'code' | 'expiresAt' | 'credentialId'> & {
       nodeRedCredentials?: NodeRedCredentials;
+      credentialsExpireAt?: number | undefined;
     }
   ): AuthorizationCode {
-    const { nodeRedCredentials, ...rest } = params;
-    const credentialId = nodeRedCredentials ? this.storeCredentials(nodeRedCredentials) : undefined;
+    const { nodeRedCredentials, credentialsExpireAt, ...rest } = params;
+    const credentialId = nodeRedCredentials
+      ? this.storeCredentials(nodeRedCredentials, credentialsExpireAt)
+      : undefined;
     const code: AuthorizationCode = {
       ...rest,
       ...(credentialId && { credentialId }),
@@ -271,21 +318,33 @@ export class OAuthServer {
       expiresAt: Date.now() + TOKEN_TTL_MS,
     };
     this.tokens.set(token.token, token);
+    this.persist();
     return token;
   }
 
+  /**
+   * A token is valid only while its Node-RED login is: once the login has
+   * expired the token is refused and the client has to sign in again. A token
+   * without a Node-RED login is never valid, so tool calls can't fall back to
+   * the server's own Node-RED credentials.
+   */
   validateToken(token: string): AccessToken | null {
     const entry = this.tokens.get(token);
     if (!entry) return null;
-    if (Date.now() > entry.expiresAt) {
+    if (
+      Date.now() > entry.expiresAt ||
+      !entry.credentialId ||
+      !this.retrieveCredentials(entry.credentialId)
+    ) {
       this.tokens.delete(token);
+      this.persist();
       return null;
     }
     return entry;
   }
 
   revokeToken(token: string): void {
-    this.tokens.delete(token);
+    if (this.tokens.delete(token)) this.persist();
   }
 
   // ── Refresh Token ─────────────────────────────────────────────────────────
@@ -297,19 +356,23 @@ export class OAuthServer {
       expiresAt: Date.now() + REFRESH_TOKEN_TTL_MS,
     };
     this.refreshTokens.set(refreshToken.token, refreshToken);
+    this.persist();
     return refreshToken;
   }
 
   consumeRefreshToken(token: string): RefreshToken | null {
     const entry = this.refreshTokens.get(token);
-    this.refreshTokens.delete(token); // single-use — rotate on refresh
+    if (!this.refreshTokens.delete(token)) return null; // single-use — rotate on refresh
+    this.persist();
     if (!entry) return null;
     if (Date.now() > entry.expiresAt) return null;
+    if (!entry.credentialId || !this.retrieveCredentials(entry.credentialId)) return null;
+    this.extendCredentials(entry.credentialId);
     return entry;
   }
 
   revokeRefreshToken(token: string): void {
-    this.refreshTokens.delete(token);
+    if (this.refreshTokens.delete(token)) this.persist();
   }
 
   private withCredentialId(id?: string): { credentialId: string } | Record<never, never> {
@@ -425,7 +488,7 @@ export class OAuthServer {
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#x27;');
 
-    // GET /authorize — show the owner sign-in form
+    // GET /authorize — show the Node-RED sign-in form
     const handleAuthorizeGet = (req: Request, res: Response): void => {
       const {
         client_id,
@@ -468,6 +531,7 @@ export class OAuthServer {
             scopes: ['mcp:read', 'mcp:write', 'mcp:admin'],
           };
           this.clients.set(client_id, newClient);
+          this.persist();
           client = newClient;
         } else if (isLocalDevUrl(client_id)) {
           // Development only (never in production). No metadata fetch: the
@@ -514,8 +578,8 @@ export class OAuthServer {
         return;
       }
 
-      // Show the owner sign-in form. The Node-RED target and its credentials
-      // are fixed in the server configuration and are never asked for here.
+      // Show the sign-in form. The person signs in with their own Node-RED
+      // login; the Node-RED target itself is fixed in the server configuration.
       const errorMsg = (req.query.error as string) ?? '';
       auditView('success');
       // Allow embedding from claude.ai (removes frame restrictions)
@@ -535,27 +599,37 @@ export class OAuthServer {
     h1 { font-size: 1.4rem; font-weight: 700; margin-bottom: .25rem; color: #111; }
     .subtitle { font-size: .85rem; color: #666; margin-bottom: 1.5rem; }
     label { display: block; font-size: .85rem; font-weight: 600; color: #333; margin-bottom: .3rem; }
-    input[type=password] { width: 100%; padding: .6rem .75rem; border: 1px solid #ddd; border-radius: 7px; font-size: .9rem; margin-bottom: 1rem; outline: none; transition: border .15s; }
+    input[type=text], input[type=password] { width: 100%; padding: .6rem .75rem; border: 1px solid #ddd; border-radius: 7px; font-size: .9rem; margin-bottom: 1rem; outline: none; transition: border .15s; }
     input:focus { border-color: #7c3aed; box-shadow: 0 0 0 3px rgba(124,58,237,.15); }
     .error { background: #fee2e2; color: #b91c1c; border: 1px solid #fca5a5; border-radius: 7px; padding: .7rem 1rem; font-size: .85rem; margin-bottom: 1rem; }
     .success { background: #d1fae5; color: #065f46; border: 1px solid #6ee7b7; border-radius: 7px; padding: .7rem 1rem; font-size: .85rem; margin-bottom: 1rem; }
     #submit-btn { width: 100%; padding: .75rem; background: #7c3aed; color: #fff; border: none; border-radius: 7px; font-size: 1rem; font-weight: 600; cursor: pointer; transition: background .15s; }
     #submit-btn:hover:not(:disabled) { background: #6d28d9; }
     #submit-btn:disabled { background: #a78bfa; cursor: not-allowed; }
+    .token-box { font-size: .85rem; color: #555; margin-bottom: 1rem; }
+    .token-box summary { cursor: pointer; margin-bottom: .5rem; }
     .lock { text-align: center; font-size: .75rem; color: #999; margin-top: 1rem; }
   </style>
 </head>
 <body>
   <div class="card">
     <h1>🔌 חיבור ל-Node-RED</h1>
-    <p class="subtitle">הגישה מותרת לבעלים בלבד</p>
+    <p class="subtitle">התחבר עם פרטי ההתחברות שלך ל-Node-RED</p>
     <div id="msg-box">${errorMsg ? `<div class="error">⚠️ ${escHtml(errorMsg)}</div>` : ''}</div>
 
-    <label for="owner_secret">סיסמת בעלים</label>
-    <input type="password" id="owner_secret" autocomplete="current-password">
+    <label for="username">שם משתמש</label>
+    <input type="text" id="username" autocomplete="username">
+
+    <label for="password">סיסמה</label>
+    <input type="password" id="password" autocomplete="current-password">
+
+    <details class="token-box">
+      <summary>או התחבר עם API token</summary>
+      <input type="password" id="api_token" autocomplete="off">
+    </details>
 
     <button id="submit-btn" type="button">התחבר</button>
-    <p class="lock">🔒 גישה לבעלים בלבד</p>
+    <p class="lock">🔒 הפרטים נבדקים מול ה-Node-RED שהשרת מוגדר אליו</p>
   </div>
   <script>
     function showMessage(kind, text) {
@@ -569,8 +643,13 @@ export class OAuthServer {
 
     document.getElementById('submit-btn').addEventListener('click', function() {
       var btn = this;
-      var ownerSecret = document.getElementById('owner_secret').value;
-      if (!ownerSecret) { showMessage('error', '⚠️ יש להזין סיסמה'); return; }
+      var username = document.getElementById('username').value;
+      var password = document.getElementById('password').value;
+      var apiToken = document.getElementById('api_token').value;
+      if (!apiToken && (!username || !password)) {
+        showMessage('error', '⚠️ יש להזין שם משתמש וסיסמה, או API token');
+        return;
+      }
 
       btn.disabled = true;
       btn.textContent = '⏳ מתחבר...';
@@ -585,7 +664,9 @@ export class OAuthServer {
         scope: ${JSON.stringify(scope ?? '').replace(/</g, '\\u003c')},
         code_challenge: ${JSON.stringify(code_challenge).replace(/</g, '\\u003c')},
         code_challenge_method: ${JSON.stringify(code_challenge_method ?? 'S256').replace(/</g, '\\u003c')},
-        owner_secret: ownerSecret
+        username: username,
+        password: password,
+        api_token: apiToken
       });
 
       fetch('/authorize', {
@@ -613,10 +694,11 @@ export class OAuthServer {
 </html>`);
     };
 
-    // POST /authorize — check the owner secret and issue an auth code.
-    // The code carries no Node-RED credentials: the MCP server always talks to
-    // the Node-RED instance configured in its own environment (NODERED_URL).
-    const handleAuthorizePost = (req: Request, res: Response): void => {
+    // POST /authorize — check the person's Node-RED login and issue an auth code.
+    // The login is checked live against the configured Node-RED (NODERED_URL)
+    // and kept server-side; every tool call of this sign-in uses exactly it,
+    // never the server's own Node-RED credentials.
+    const handleAuthorizePost = async (req: Request, res: Response): Promise<void> => {
       // OAuth params may arrive via hidden form fields (body) or query string — check both
       const merged = {
         ...(req.query as Record<string, string>),
@@ -629,16 +711,23 @@ export class OAuthServer {
         scope,
         code_challenge,
         code_challenge_method,
-        owner_secret,
+        username,
+        password,
+        api_token,
       } = merged;
 
-      const auditAuthorize = (outcome: 'success' | 'failure', reason?: string): void => {
+      const auditAuthorize = (
+        outcome: 'success' | 'failure',
+        reason?: string,
+        extra: { user_id?: string; auth_method?: string } = {}
+      ): void => {
         res.locals.auditLogged = true;
         auditLog.logRequest(req, 'oauth.authorize', {
           outcome,
           reason,
           client_id,
           redirect_origin: auditOrigin(redirect_uri),
+          ...extra,
         });
       };
 
@@ -697,46 +786,58 @@ export class OAuthServer {
         return;
       }
 
-      // Owner gate — fail closed when no (strong enough) secret is configured
-      const expectedSecret = getOwnerSecret();
-      if (!expectedSecret) {
-        console.warn(
-          `[AUTH POST] refused: OAUTH_OWNER_SECRET is not set or shorter than ${MIN_OWNER_SECRET_LENGTH} chars`
-        );
-        auditAuthorize('failure', 'owner_secret_not_configured');
-        sendError('ההתחברות מושבתת בשרת הזה', 503);
-        return;
-      }
-
       if (this.isLockedOut(clientIp)) {
         auditAuthorize('failure', 'locked_out');
         sendError('יותר מדי ניסיונות שגויים, נסה שוב מאוחר יותר', 429);
         return;
       }
 
-      if (!owner_secret || !ownerSecretMatches(owner_secret, expectedSecret)) {
-        this.recordFailedAttempt(clientIp);
-        auditAuthorize('failure', owner_secret ? 'wrong_owner_secret' : 'missing_owner_secret');
-        sendError('סיסמה שגויה', 401);
+      const login = await nodeRedAuth.login({ username, password, apiToken: api_token });
+      if (!login.ok) {
+        const messages: Record<NodeRedLoginFailure, [string, number]> = {
+          missing_credentials: ['יש להזין שם משתמש וסיסמה, או API token', 400],
+          invalid_credentials: ['פרטי ההתחברות ל-Node-RED שגויים', 401],
+          nodered_unreachable: ['אין חיבור ל-Node-RED כרגע, נסה שוב מאוחר יותר', 502],
+          nodered_login_disabled: [
+            'ב-Node-RED הזה אין התחברות מופעלת, ולכן אי אפשר להתחבר אליו מרחוק',
+            503,
+          ],
+        };
+        if (login.reason === 'invalid_credentials' || login.reason === 'missing_credentials') {
+          this.recordFailedAttempt(clientIp);
+        }
+        if (login.reason === 'nodered_login_disabled') {
+          console.warn(
+            '[AUTH POST] refused: the configured Node-RED answers its admin API without a login'
+          );
+        }
+        auditAuthorize('failure', login.reason);
+        const [message, status] = messages[login.reason];
+        sendError(message, status);
         return;
       }
 
       this.clearFailedAttempts(clientIp);
 
-      // Issue authorization code (no embedded credentials)
+      // Issue authorization code; the Node-RED login stays server-side
       const authCode = this.createAuthorizationCode({
         clientId: client_id,
         redirectUri: redirect_uri,
-        userId: 'mcp-owner',
+        userId: login.userId,
         scopes: scope ? scope.split(' ') : ['mcp:read', 'mcp:write'],
         codeChallenge: code_challenge,
         codeChallengeMethod: 'S256',
+        nodeRedCredentials: login.credentials,
+        credentialsExpireAt: login.expiresAt,
       });
 
       const callbackParams = new URLSearchParams({ code: authCode.code });
       if (state) callbackParams.set('state', state);
       const callbackUrl = `${redirect_uri}?${callbackParams.toString()}`;
-      auditAuthorize('success');
+      auditAuthorize('success', undefined, {
+        user_id: login.userId,
+        auth_method: login.credentials.authType,
+      });
 
       if (wantsJson) {
         res.json({ redirect_to: callbackUrl });
@@ -747,8 +848,13 @@ export class OAuthServer {
 
     router.get('/authorize', handleAuthorizeGet);
     router.get('/oauth/authorize', handleAuthorizeGet);
-    router.post('/authorize', handleAuthorizePost);
-    router.post('/oauth/authorize', handleAuthorizePost);
+    const authorizePost = (req: Request, res: Response): void => {
+      handleAuthorizePost(req, res).catch(() => {
+        if (!res.headersSent) res.status(500).json({ error: 'server_error' });
+      });
+    };
+    router.post('/authorize', authorizePost);
+    router.post('/oauth/authorize', authorizePost);
 
     // ── Token Endpoint ────────────────────────────────────────────────────
     // Claude.ai web hardcodes /token, compliant clients use path from metadata.

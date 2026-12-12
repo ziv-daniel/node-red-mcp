@@ -9,7 +9,20 @@ and this project adheres to
 
 ## [Unreleased] - 2025-11-22
 
+### Changed
+
+- **Claude.ai connector sign-in uses your Node-RED login**: the OAuth sign-in
+  page asks for the Node-RED username and password (or an API token) and checks
+  it live against `NODERED_URL`; tool calls run with that login. The separate
+  owner passphrase (`OAUTH_OWNER_SECRET`) is gone. A Node-RED with no login
+  enabled can't be used for this sign-in. OAuth tokens that carry no Node-RED
+  login are refused.
+
 ### Added
+
+- **Sign-ins kept across restarts**: Claude.ai connector sign-ins are saved to
+  `./data/oauth-store.json` (optional `OAUTH_STORE_FILE`), encrypted with
+  `JWT_SECRET`, so a restart or redeploy doesn't force a new sign-in.
 
 - **`deploy_flow` tool**: Revision-safe replacement of one tab via Admin API v2.
   Requires `expected_rev` from a prior `get_flows` / `get_flow` read (optimistic
