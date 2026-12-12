@@ -264,6 +264,11 @@ it. Nothing else to set up.
   across container redeploys, mount `/app/data` as a volume.
 - A sign-in lasts as long as Claude.ai keeps using it (30 days without use), or
   until the Node-RED session behind it ends.
+- Optional: if your Node-RED accepts more logins than should reach this server,
+  set `OAUTH_ALLOWED_USERS` to the only usernames that may sign in (comma
+  separated, matched exactly). Other logins are refused, earlier sign-ins of
+  users no longer on the list stop working, and API-token sign-ins are refused
+  while the list is set.
 
 ### Node-RED Authentication
 
@@ -368,6 +373,7 @@ credential pair sent independently of the Bearer exchange.
 | `PORT`                            | No       | `3000`                    | Listen port                                                                                                                                                                                                                             |
 | `LOG_LEVEL`                       | No       | `info`                    | `debug`, `info`, `warn`, `error`                                                                                                                                                                                                        |
 | `NODERED_TLS_REJECT_UNAUTHORIZED` | No       | `true`                    | Set `false` to allow self-signed TLS                                                                                                                                                                                                    |
+| `OAUTH_ALLOWED_USERS`             | No       | —                         | Comma-separated Node-RED usernames that may sign in to the Claude.ai connector. Unset, any working Node-RED login may sign in                                                                                                           |
 | `OAUTH_STORE_FILE`                | No       | `./data/oauth-store.json` | Where Claude.ai connector sign-ins are kept across restarts, encrypted with `JWT_SECRET`. Set `off` to keep them in memory only — see [Claude.ai Web Connector](#claudeai-web-connector-oauth)                                          |
 | `TRUST_PROXY`                     | No       | `false`                   | Reverse proxy hops to trust — see [Running Behind a Reverse Proxy](#running-behind-a-reverse-proxy)                                                                                                                                     |
 | `EMBEDDING_API_URL`               | No       | —                         | Base URL of an OpenAI-compatible embeddings API (the server POSTs to `<url>/embeddings`, with no API key). Unset, `semantic_search_flows` uses BM25 keyword ranking. Flow and node text is sent to this URL                             |

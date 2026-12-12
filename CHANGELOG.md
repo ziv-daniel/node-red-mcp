@@ -20,6 +20,10 @@ and this project adheres to
 
 ### Added
 
+- **Optional allowed usernames for the Claude.ai connector**:
+  `OAUTH_ALLOWED_USERS` lists the only Node-RED usernames that may sign in.
+  Unset, nothing changes. While it is set, other logins and API-token sign-ins
+  are refused, and earlier sign-ins of users no longer on the list stop working.
 - **Sign-ins kept across restarts**: Claude.ai connector sign-ins are saved to
   `./data/oauth-store.json` (optional `OAUTH_STORE_FILE`), encrypted with
   `JWT_SECRET`, so a restart or redeploy doesn't force a new sign-in.

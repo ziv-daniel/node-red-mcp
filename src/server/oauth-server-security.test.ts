@@ -1066,6 +1066,62 @@ describe('Node-RED login sign-in', () => {
     expect(res.status).toBe(200);
   });
 
+  describe('with OAUTH_ALLOWED_USERS set', () => {
+    afterEach(() => {
+      delete process.env.OAUTH_ALLOWED_USERS;
+    });
+
+    it('signs in a listed username', async () => {
+      process.env.OAUTH_ALLOWED_USERS = `someone-else, ${NR_USER}`;
+      const res = await request(app).post('/authorize').type('form').send(authorizeBody(NR_LOGIN));
+      expect(res.status).toBe(200);
+      expect(res.body.redirect_to).toContain('code=');
+    });
+
+    it('refuses a working login whose username is not listed', async () => {
+      process.env.OAUTH_ALLOWED_USERS = 'someone-else';
+      const res = await request(app).post('/authorize').type('form').send(authorizeBody(NR_LOGIN));
+      expect(res.status).toBe(403);
+      expect(res.body.redirect_to).toBeUndefined();
+    });
+
+    it('counts refused usernames toward the lockout', async () => {
+      process.env.OAUTH_ALLOWED_USERS = 'someone-else';
+      for (let i = 0; i < 5; i++) {
+        const res = await request(app)
+          .post('/authorize')
+          .type('form')
+          .send(authorizeBody(NR_LOGIN));
+        expect(res.status).toBe(403);
+      }
+      process.env.OAUTH_ALLOWED_USERS = NR_USER;
+      const res = await request(app).post('/authorize').type('form').send(authorizeBody(NR_LOGIN));
+      expect(res.status).toBe(429);
+    });
+
+    it('refuses an API-token sign-in', async () => {
+      process.env.OAUTH_ALLOWED_USERS = NR_USER;
+      const res = await request(app)
+        .post('/authorize')
+        .type('form')
+        .send(authorizeBody({ api_token: 'test-api-token-0123456789' }));
+      expect(res.status).toBe(403);
+      expect(res.body.redirect_to).toBeUndefined();
+    });
+
+    it('stops accepting earlier sign-ins of users who are no longer listed', async () => {
+      const accessToken = await getAccessToken(NR_LOGIN);
+      process.env.OAUTH_ALLOWED_USERS = 'someone-else';
+      const mcpRes = await request(app)
+        .post('/mcp')
+        .set('Authorization', `Bearer ${accessToken}`)
+        .set('Content-Type', 'application/json')
+        .send({ jsonrpc: '2.0', method: 'tools/list', params: {}, id: 8 });
+      expect(mcpRes.status).toBe(401);
+      expect(mockMcpServer.callToolPublic).not.toHaveBeenCalled();
+    });
+  });
+
   it('locks out after repeated wrong logins, even if the right one follows', async () => {
     for (let i = 0; i < 5; i++) {
       const res = await request(app)

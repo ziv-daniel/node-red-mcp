@@ -33,6 +33,8 @@ services:
       # Security
       # Also encrypts the saved Claude.ai sign-ins in /app/data
       JWT_SECRET: ${JWT_SECRET}
+      # Optional: only these Node-RED usernames may sign in (comma separated)
+      OAUTH_ALLOWED_USERS: ${OAUTH_ALLOWED_USERS:-}
 
       # Logging
       LOG_LEVEL: ${LOG_LEVEL:-info}
