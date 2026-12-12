@@ -1619,16 +1619,36 @@ export class McpNodeRedServer {
    */
   async callToolPublic(name: string, args: any, nodeRedCredentials?: NodeRedCredentials) {
     if (nodeRedCredentials) {
-      const savedClient = this.nodeRedClient;
+      // Per-request credentials may only target the configured Node-RED instance
+      // and must carry their own auth. An empty token would otherwise make the
+      // client fall back to the server's own env credentials (see
+      // NodeRedAPIClient.hasExplicitAuthOverride), and a foreign URL would receive them.
+      let requestedOrigin: string;
+      let configuredOrigin: string;
+      try {
+        requestedOrigin = new URL(nodeRedCredentials.url).origin;
+        configuredOrigin = new URL(process.env.NODERED_URL || 'http://localhost:1880').origin;
+      } catch {
+        throw new Error('Node-RED target is not allowed');
+      }
+      if (requestedOrigin !== configuredOrigin) {
+        throw new Error('Node-RED target is not allowed');
+      }
       const authHeader =
         nodeRedCredentials.authType === 'basic'
-          ? `Basic ${Buffer.from(`${nodeRedCredentials.username}:${nodeRedCredentials.password}`).toString('base64')}`
+          ? nodeRedCredentials.username && nodeRedCredentials.password
+            ? `Basic ${Buffer.from(`${nodeRedCredentials.username}:${nodeRedCredentials.password}`).toString('base64')}`
+            : undefined
           : nodeRedCredentials.token
             ? `Bearer ${nodeRedCredentials.token}`
             : undefined;
+      if (!authHeader) {
+        throw new Error('Node-RED credentials are incomplete');
+      }
+      const savedClient = this.nodeRedClient;
       this.nodeRedClient = new NodeRedAPIClient({
         baseURL: nodeRedCredentials.url,
-        headers: authHeader ? { Authorization: authHeader } : {},
+        headers: { Authorization: authHeader },
       });
       try {
         return await this.callTool(name, args);

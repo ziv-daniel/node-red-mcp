@@ -33,6 +33,8 @@ services:
 
       # Security
       JWT_SECRET: ${JWT_SECRET}
+      # Owner passphrase for the OAuth sign-in page (min 16 chars). Unset = sign-in refused.
+      OAUTH_OWNER_SECRET: ${OAUTH_OWNER_SECRET}
 
       # Logging
       LOG_LEVEL: ${LOG_LEVEL:-info}

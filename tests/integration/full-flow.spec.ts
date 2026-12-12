@@ -122,6 +122,8 @@ describe('Full Claude.ai connection flow', () => {
   beforeAll(async () => {
     // Skip Node-RED credential validation in integration tests (no real Node-RED)
     process.env.NODERED_SKIP_CREDENTIAL_VALIDATION = 'true';
+    // The sign-in page only issues codes to the owner; the mock client sends this secret
+    process.env.OAUTH_OWNER_SECRET = 'integration-owner-secret-0123456789';
 
     const oauthServer = new OAuthServer();
     const sessionManager = new SessionManager();

@@ -4,7 +4,7 @@
  * Required for Claude.ai web connector integration
  */
 
-import { createHash, randomBytes } from 'crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'crypto';
 
 import axios from 'axios';
 import type { Request, Response, Router } from 'express';
@@ -23,26 +23,72 @@ const TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour
 const REFRESH_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 const CODE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
-// Allowed redirect URI prefixes for dynamically registered clients
+// Owner gate: an authorization code is only issued to someone who knows
+// OAUTH_OWNER_SECRET. Without it (or with a weak one) every sign-in is refused.
+const MIN_OWNER_SECRET_LENGTH = 16;
+const MAX_FAILED_ATTEMPTS = 5;
+const FAILED_ATTEMPT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+
+// Exact origins (scheme + host + port) that may receive authorization codes.
+// Compared against the parsed origin, never as a string prefix: a prefix check
+// would also accept look-alike hosts such as https://claude.ai.attacker.example.
 const ALLOWED_REDIRECT_ORIGINS = [
   'https://claude.ai',
   'https://app.claude.ai',
   'https://www.claude.ai',
+  'https://claude.com',
+  'https://www.claude.com',
 ];
 
-function isAllowedRedirectUri(uri: string): boolean {
+function isProduction(): boolean {
+  return process.env.NODE_ENV === 'production';
+}
+
+/** True when `uri` is an https URL whose exact origin is a trusted Claude origin. */
+export function isTrustedClaudeUrl(uri: string): boolean {
   try {
     const parsed = new URL(uri);
-    // Allow localhost for development/testing only (not in production)
-    if (process.env.NODE_ENV !== 'production') {
-      if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
-        return true;
-      }
-    }
-    return ALLOWED_REDIRECT_ORIGINS.some(origin => uri.startsWith(origin));
+    return parsed.protocol === 'https:' && ALLOWED_REDIRECT_ORIGINS.includes(parsed.origin);
   } catch {
     return false;
   }
+}
+
+/** Localhost URLs are accepted for development and tests only, never in production. */
+function isLocalDevUrl(uri: string): boolean {
+  if (isProduction()) return false;
+  try {
+    const parsed = new URL(uri);
+    return parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedRedirectUri(uri: string): boolean {
+  return isTrustedClaudeUrl(uri) || isLocalDevUrl(uri);
+}
+
+/**
+ * Returns the configured owner secret, or null when sign-in must be refused
+ * (variable unset or shorter than MIN_OWNER_SECRET_LENGTH).
+ */
+export function getOwnerSecret(): string | null {
+  const secret = process.env.OAUTH_OWNER_SECRET?.trim();
+  if (!secret || secret.length < MIN_OWNER_SECRET_LENGTH) return null;
+  return secret;
+}
+
+/** Constant-time comparison (hashing first so differing lengths leak nothing). */
+export function ownerSecretMatches(candidate: string, expected: string): boolean {
+  const a = createHash('sha256').update(candidate, 'utf8').digest();
+  const b = createHash('sha256').update(expected, 'utf8').digest();
+  return timingSafeEqual(a, b);
+}
+
+/** Make an untrusted value safe for a single log line. */
+function logValue(value: string | undefined): string {
+  return JSON.stringify(value ?? '').slice(0, 200);
 }
 
 export class OAuthServer {
@@ -54,6 +100,7 @@ export class OAuthServer {
     string,
     { credentials: NodeRedCredentials; expiresAt: number }
   >();
+  private failedAttempts = new Map<string, { count: number; windowStart: number }>();
   private cleanupInterval: NodeJS.Timeout;
 
   constructor() {
@@ -77,6 +124,35 @@ export class OAuthServer {
     for (const [k, v] of this.credentialStore) {
       if (now > v.expiresAt) this.credentialStore.delete(k);
     }
+    for (const [k, v] of this.failedAttempts) {
+      if (now - v.windowStart > FAILED_ATTEMPT_WINDOW_MS) this.failedAttempts.delete(k);
+    }
+  }
+
+  // ── Owner gate brute-force protection ────────────────────────────────────
+
+  isLockedOut(key: string): boolean {
+    const entry = this.failedAttempts.get(key);
+    if (!entry) return false;
+    if (Date.now() - entry.windowStart > FAILED_ATTEMPT_WINDOW_MS) {
+      this.failedAttempts.delete(key);
+      return false;
+    }
+    return entry.count >= MAX_FAILED_ATTEMPTS;
+  }
+
+  recordFailedAttempt(key: string): void {
+    const now = Date.now();
+    const entry = this.failedAttempts.get(key);
+    if (!entry || now - entry.windowStart > FAILED_ATTEMPT_WINDOW_MS) {
+      this.failedAttempts.set(key, { count: 1, windowStart: now });
+    } else {
+      entry.count += 1;
+    }
+  }
+
+  clearFailedAttempts(key: string): void {
+    this.failedAttempts.delete(key);
   }
 
   private storeCredentials(credentials: NodeRedCredentials): string {
@@ -123,10 +199,10 @@ export class OAuthServer {
         // Legacy / fallback paths
         'https://claude.ai/oauth/callback',
         'https://app.claude.ai/oauth/callback',
-        // Allow localhost redirect for testing
+        // Localhost redirects for testing (dropped in production)
         'http://localhost:3000/oauth/callback',
         'http://localhost:8080/oauth/callback',
-      ],
+      ].filter(isAllowedRedirectUri),
       name: 'Claude.ai',
       scopes: ['mcp:read', 'mcp:write', 'mcp:admin'],
     });
@@ -238,6 +314,12 @@ export class OAuthServer {
     return id ? { credentialId: id } : {};
   }
 
+  /** redirect_uri must be registered, or (for URL-based clients) on an exact trusted origin. */
+  private isRedirectAllowedForClient(client: OAuthClient, redirectUri: string): boolean {
+    if (client.redirectUris.length === 0) return isAllowedRedirectUri(redirectUri);
+    return client.redirectUris.includes(redirectUri);
+  }
+
   // ── PKCE ─────────────────────────────────────────────────────────────────
 
   verifyCodeChallenge(verifier: string, challenge: string, method: 'S256'): boolean {
@@ -327,7 +409,7 @@ export class OAuthServer {
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#x27;');
 
-    // GET /authorize — show login form for the user to enter Node-RED credentials
+    // GET /authorize — show the owner sign-in form
     const handleAuthorizeGet = async (req: Request, res: Response): Promise<void> => {
       const {
         client_id,
@@ -344,86 +426,50 @@ export class OAuthServer {
         return;
       }
 
-      // Resolve client — support Client ID Metadata Documents (URL-based client IDs)
+      // Resolve client. Only pre-registered/dynamically registered clients and
+      // URL-based client IDs (Client ID Metadata Documents) on a trusted Claude
+      // origin are accepted. Any other URL client_id is rejected.
       let client = this.clients.get(client_id);
       if (!client) {
-        // Support Client ID Metadata Documents (URL-based client IDs)
-        // If the client_id is a URL from a trusted origin, auto-register the client.
-        // We skip fetching the metadata document itself because it may be behind
-        // Cloudflare or other auth (e.g. claude.ai). Instead we trust the origin
-        // and validate redirect_uri against ALLOWED_REDIRECT_ORIGINS below.
-        const trustedOrigin = ALLOWED_REDIRECT_ORIGINS.find(origin =>
-          client_id.startsWith(`${origin}/`)
-        );
-        if (trustedOrigin) {
+        if (isTrustedClaudeUrl(client_id)) {
+          // We skip fetching the metadata document itself because it may be behind
+          // Cloudflare or other auth (e.g. claude.ai). Instead we trust the origin
+          // and validate redirect_uri against ALLOWED_REDIRECT_ORIGINS below.
           const newClient: OAuthClient = {
             clientId: client_id,
-            redirectUris: [], // validated via origin check below
+            redirectUris: [], // validated via exact origin check below
             name: client_id,
             scopes: ['mcp:read', 'mcp:write', 'mcp:admin'],
           };
           this.clients.set(client_id, newClient);
           client = newClient;
-        } else if (client_id.startsWith('https://') || client_id.startsWith('http://')) {
-          // Only allow known trusted origins (Claude.ai, localhost for dev)
-          const allowedClientMetadataHosts = [
-            'claude.ai',
-            'www.claude.ai',
-            'localhost',
-            '127.0.0.1',
-          ];
-          const parsedClientId = new URL(client_id);
-          const hostAllowed = allowedClientMetadataHosts.some(
-            h => parsedClientId.hostname === h || parsedClientId.hostname.endsWith('.claude.ai')
-          );
-
-          if (!hostAllowed) {
-            // Skip metadata fetch silently — treat as public client without metadata
+        } else if (isLocalDevUrl(client_id)) {
+          // Development only: fetch the local metadata document
+          try {
+            const metaResp = await axios.get<{
+              redirect_uris?: string[];
+              client_name?: string;
+              scope?: string;
+            }>(client_id, { timeout: 5000 });
+            const meta = metaResp.data;
+            const redirectUris = (meta.redirect_uris ?? []).filter(isAllowedRedirectUri);
             const newClient: OAuthClient = {
               clientId: client_id,
-              redirectUris: [],
-              name: client_id,
-              scopes: ['mcp:read', 'mcp:write', 'mcp:admin'],
+              redirectUris,
+              name: meta.client_name ?? client_id,
+              scopes: (meta.scope ?? 'mcp:read mcp:write mcp:admin').split(' '),
             };
             this.clients.set(client_id, newClient);
             client = newClient;
-          } else {
-            // Trusted origin — try fetching the metadata document
-            try {
-              const metaResp = await axios.get<{
-                redirect_uris?: string[];
-                client_name?: string;
-                scope?: string;
-              }>(client_id, { timeout: 5000 });
-              const meta = metaResp.data;
-              const redirectUris: string[] = meta.redirect_uris ?? [];
-              const allowed = redirectUris.some(uri =>
-                ALLOWED_REDIRECT_ORIGINS.some(origin => uri.startsWith(origin))
-              );
-              if (!allowed && redirectUris.length > 0) {
-                res.status(400).json({
-                  error: 'invalid_client',
-                  error_description: 'Client redirect URIs not from allowed origins',
-                });
-                return;
-              }
-              const newClient: OAuthClient = {
-                clientId: client_id,
-                redirectUris,
-                name: meta.client_name ?? client_id,
-                scopes: (meta.scope ?? 'mcp:read mcp:write mcp:admin').split(' '),
-              };
-              this.clients.set(client_id, newClient);
-              client = newClient;
-            } catch {
-              res.status(400).json({
-                error: 'invalid_client',
-                error_description: 'Could not fetch client metadata document',
-              });
-              return;
-            }
+          } catch {
+            res.status(400).json({
+              error: 'invalid_client',
+              error_description: 'Could not fetch client metadata document',
+            });
+            return;
           }
         } else {
+          console.warn(`[AUTH GET] rejected unknown client_id=${logValue(client_id)}`);
           res.status(400).json({ error: 'invalid_client', error_description: 'Unknown client_id' });
           return;
         }
@@ -436,24 +482,10 @@ export class OAuthServer {
           .json({ error: 'invalid_request', error_description: 'redirect_uri required' });
         return;
       }
-      // Allow if listed in registered URIs, or if client has no redirect_uris registered
-      // (metadata document clients may have empty list — fallback to origin check)
-      const redirectOk =
-        client.redirectUris.length === 0
-          ? ALLOWED_REDIRECT_ORIGINS.some(origin => redirect_uri.startsWith(origin))
-          : client.redirectUris.includes(redirect_uri);
-      if (!redirectOk) {
+      if (!this.isRedirectAllowedForClient(client, redirect_uri)) {
         res.status(400).json({
           error: 'invalid_request',
           error_description: 'redirect_uri does not match registered URIs',
-        });
-        return;
-      }
-
-      if (!code_challenge) {
-        res.status(400).json({
-          error: 'invalid_request',
-          error_description: 'code_challenge required (PKCE S256)',
         });
         return;
       }
@@ -467,8 +499,8 @@ export class OAuthServer {
         return;
       }
 
-      // Show the Node-RED credential form — user must submit credentials
-      const defaultUrl = process.env.NODERED_URL ?? '';
+      // Show the owner sign-in form. The Node-RED target and its credentials
+      // are fixed in the server configuration and are never asked for here.
       const errorMsg = (req.query.error as string) ?? '';
       // Allow embedding from claude.ai (removes frame restrictions)
       res.removeHeader('X-Frame-Options');
@@ -487,13 +519,8 @@ export class OAuthServer {
     h1 { font-size: 1.4rem; font-weight: 700; margin-bottom: .25rem; color: #111; }
     .subtitle { font-size: .85rem; color: #666; margin-bottom: 1.5rem; }
     label { display: block; font-size: .85rem; font-weight: 600; color: #333; margin-bottom: .3rem; }
-    input[type=text], input[type=password], input[type=url] { width: 100%; padding: .6rem .75rem; border: 1px solid #ddd; border-radius: 7px; font-size: .9rem; margin-bottom: 1rem; outline: none; transition: border .15s; }
+    input[type=password] { width: 100%; padding: .6rem .75rem; border: 1px solid #ddd; border-radius: 7px; font-size: .9rem; margin-bottom: 1rem; outline: none; transition: border .15s; }
     input:focus { border-color: #7c3aed; box-shadow: 0 0 0 3px rgba(124,58,237,.15); }
-    .tabs { display: flex; gap: .5rem; margin-bottom: 1rem; }
-    .tab { flex: 1; padding: .5rem; border: 1px solid #ddd; border-radius: 7px; background: #f9f9f9; cursor: pointer; font-size: .85rem; text-align: center; transition: all .15s; }
-    .tab.active { background: #7c3aed; color: #fff; border-color: #7c3aed; font-weight: 600; }
-    .panel { display: none; }
-    .panel.active { display: block; }
     .error { background: #fee2e2; color: #b91c1c; border: 1px solid #fca5a5; border-radius: 7px; padding: .7rem 1rem; font-size: .85rem; margin-bottom: 1rem; }
     .success { background: #d1fae5; color: #065f46; border: 1px solid #6ee7b7; border-radius: 7px; padding: .7rem 1rem; font-size: .85rem; margin-bottom: 1rem; }
     #submit-btn { width: 100%; padding: .75rem; background: #7c3aed; color: #fff; border: none; border-radius: 7px; font-size: 1rem; font-weight: 600; cursor: pointer; transition: background .15s; }
@@ -505,68 +532,44 @@ export class OAuthServer {
 <body>
   <div class="card">
     <h1>🔌 חיבור ל-Node-RED</h1>
-    <p class="subtitle">הזן את פרטי ה-Node-RED שאליו Claude יתחבר</p>
+    <p class="subtitle">הגישה מותרת לבעלים בלבד</p>
     <div id="msg-box">${errorMsg ? `<div class="error">⚠️ ${escHtml(errorMsg)}</div>` : ''}</div>
 
-    <label for="nr_url">כתובת Node-RED</label>
-    <input type="url" id="nr_url" value="${defaultUrl}" placeholder="https://nodered.example.com">
-
-    <label>סוג הזדהות</label>
-    <div class="tabs">
-      <div class="tab active" data-tab="bearer">Bearer Token</div>
-      <div class="tab" data-tab="basic">שם משתמש + סיסמה</div>
-    </div>
-
-    <div id="panel-bearer" class="panel active">
-      <label for="nr_token">API Token</label>
-      <input type="password" id="nr_token" placeholder="הכנס Bearer token">
-    </div>
-    <div id="panel-basic" class="panel">
-      <label for="nr_username">שם משתמש</label>
-      <input type="text" id="nr_username" placeholder="admin">
-      <label for="nr_password">סיסמה</label>
-      <input type="password" id="nr_password" placeholder="••••••••">
-    </div>
+    <label for="owner_secret">סיסמת בעלים</label>
+    <input type="password" id="owner_secret" autocomplete="current-password">
 
     <button id="submit-btn" type="button">התחבר</button>
-    <p class="lock">🔒 הפרטים מוצפנים ב-JWT ולא נשמרים בשרת</p>
+    <p class="lock">🔒 גישה לבעלים בלבד</p>
   </div>
   <script>
-    var authType = 'bearer';
-    document.querySelectorAll('.tab').forEach(function(tab) {
-      tab.addEventListener('click', function() {
-        authType = this.dataset.tab;
-        document.querySelectorAll('.tab').forEach(function(t) { t.classList.remove('active'); });
-        document.querySelectorAll('.panel').forEach(function(p) { p.classList.remove('active'); });
-        this.classList.add('active');
-        document.getElementById('panel-' + authType).classList.add('active');
-      });
-    });
+    function showMessage(kind, text) {
+      var box = document.getElementById('msg-box');
+      box.innerHTML = '';
+      var div = document.createElement('div');
+      div.className = kind;
+      div.textContent = text;
+      box.appendChild(div);
+    }
 
     document.getElementById('submit-btn').addEventListener('click', function() {
       var btn = this;
-      var msgBox = document.getElementById('msg-box');
-      var nr_url = document.getElementById('nr_url').value.trim();
-      if (!nr_url) { msgBox.innerHTML = '<div class="error">⚠️ יש להזין כתובת Node-RED</div>'; return; }
+      var ownerSecret = document.getElementById('owner_secret').value;
+      if (!ownerSecret) { showMessage('error', '⚠️ יש להזין סיסמה'); return; }
 
       btn.disabled = true;
       btn.textContent = '⏳ מתחבר...';
-      msgBox.innerHTML = '';
+      document.getElementById('msg-box').innerHTML = '';
 
       var body = new URLSearchParams({
         _json: '1',
-        client_id: ${JSON.stringify(client_id)},
-        redirect_uri: ${JSON.stringify(redirect_uri ?? '')},
+        client_id: ${JSON.stringify(client_id).replace(/</g, '\\u003c')},
+        redirect_uri: ${JSON.stringify(redirect_uri).replace(/</g, '\\u003c')},
         response_type: 'code',
-        state: ${JSON.stringify(state ?? '')},
-        scope: ${JSON.stringify(scope ?? '')},
-        code_challenge: ${JSON.stringify(code_challenge)},
-        code_challenge_method: ${JSON.stringify(code_challenge_method ?? 'S256')},
-        nr_url: nr_url,
-        auth_type: authType,
-        nr_token: document.getElementById('nr_token').value,
-        nr_username: document.getElementById('nr_username') ? document.getElementById('nr_username').value : '',
-        nr_password: document.getElementById('nr_password') ? document.getElementById('nr_password').value : ''
+        state: ${JSON.stringify(state ?? '').replace(/</g, '\\u003c')},
+        scope: ${JSON.stringify(scope ?? '').replace(/</g, '\\u003c')},
+        code_challenge: ${JSON.stringify(code_challenge).replace(/</g, '\\u003c')},
+        code_challenge_method: ${JSON.stringify(code_challenge_method ?? 'S256').replace(/</g, '\\u003c')},
+        owner_secret: ownerSecret
       });
 
       fetch('/authorize', {
@@ -575,17 +578,16 @@ export class OAuthServer {
         body: body.toString()
       }).then(function(r) { return r.json(); }).then(function(data) {
         if (data.redirect_to) {
-          msgBox.innerHTML = '<div class="success">✅ מתחבר ל-Claude...</div>';
+          showMessage('success', '✅ מתחבר ל-Claude...');
           // Navigate top window (works in popup, iframe, and direct tab)
           try { window.top.location.href = data.redirect_to; } catch(e) { window.location.href = data.redirect_to; }
         } else {
-          var err = data.error_description || data.error || 'שגיאה לא ידועה';
-          msgBox.innerHTML = '<div class="error">⚠️ ' + err + '</div>';
+          showMessage('error', '⚠️ ' + (data.error_description || data.error || 'שגיאה לא ידועה'));
           btn.disabled = false;
           btn.textContent = 'התחבר';
         }
       }).catch(function(e) {
-        msgBox.innerHTML = '<div class="error">⚠️ שגיאת רשת: ' + e.message + '</div>';
+        showMessage('error', '⚠️ שגיאת רשת: ' + e.message);
         btn.disabled = false;
         btn.textContent = 'התחבר';
       });
@@ -595,7 +597,9 @@ export class OAuthServer {
 </html>`);
     };
 
-    // POST /authorize — process credential form, validate against Node-RED, issue auth code
+    // POST /authorize — check the owner secret and issue an auth code.
+    // The code carries no Node-RED credentials: the MCP server always talks to
+    // the Node-RED instance configured in its own environment (NODERED_URL).
     const handleAuthorizePost = async (req: Request, res: Response): Promise<void> => {
       // OAuth params may arrive via hidden form fields (body) or query string — check both
       const merged = {
@@ -609,15 +613,11 @@ export class OAuthServer {
         scope,
         code_challenge,
         code_challenge_method,
-        nr_url,
-        auth_type,
-        nr_token,
-        nr_username,
-        nr_password,
+        owner_secret,
       } = merged;
 
       // Basic param validation
-      if (!client_id || !redirect_uri || !code_challenge || !nr_url) {
+      if (!client_id || !redirect_uri || !code_challenge) {
         res
           .status(400)
           .json({ error: 'invalid_request', error_description: 'Missing required fields' });
@@ -626,10 +626,11 @@ export class OAuthServer {
 
       // Whether the client wants JSON response (JS fetch) or classic 302 redirect
       const wantsJson = merged._json === '1';
+      const clientIp = req.ip ?? req.socket?.remoteAddress ?? 'unknown';
 
-      const sendError = (msg: string): void => {
+      const sendError = (msg: string, status = 400): void => {
         if (wantsJson) {
-          res.status(400).json({ error: msg });
+          res.status(status).json({ error: msg });
         } else {
           const params = new URLSearchParams({
             client_id,
@@ -645,83 +646,73 @@ export class OAuthServer {
         }
       };
 
-      // Require S256 explicitly
-      if (!code_challenge_method || code_challenge_method !== 'S256') {
-        sendError('code_challenge_method must be S256');
-        return;
-      }
-
-      // Sanitise the Node-RED URL
-      let nodeRedUrl: string;
-      try {
-        const u = new URL(nr_url);
-        nodeRedUrl = u.origin; // strip trailing path/query
-      } catch {
-        const params = new URLSearchParams(req.body as Record<string, string>);
-        params.set('error', 'כתובת URL לא תקינה');
-        res.redirect(302, `/authorize?${params.toString()}`);
+      // The client must be known (registered or resolved by GET /authorize)
+      const client = this.clients.get(client_id);
+      if (!client) {
+        console.warn(
+          `[AUTH POST] rejected unknown client_id=${logValue(client_id)} ip=${logValue(clientIp)}`
+        );
+        res.status(400).json({ error: 'invalid_client', error_description: 'Unknown client_id' });
         return;
       }
 
       // Validate redirect_uri (re-check after POST)
-      const redirectOk =
-        ALLOWED_REDIRECT_ORIGINS.some(o => redirect_uri.startsWith(o)) ||
-        (this.clients.get(client_id)?.redirectUris ?? []).includes(redirect_uri);
-      if (!redirectOk) {
+      if (!this.isRedirectAllowedForClient(client, redirect_uri)) {
         res
           .status(400)
           .json({ error: 'invalid_request', error_description: 'redirect_uri mismatch' });
         return;
       }
 
-      // Build credentials object
-      const credentials: NodeRedCredentials =
-        auth_type === 'basic'
-          ? {
-              url: nodeRedUrl,
-              authType: 'basic',
-              ...(nr_username && { username: nr_username }),
-              ...(nr_password && { password: nr_password }),
-            }
-          : {
-              url: nodeRedUrl,
-              authType: 'bearer',
-              ...(nr_token && { token: nr_token }),
-            };
-
-      // Validate that the Node-RED URL is reachable (any HTTP response means the server is up).
-      // We do NOT validate the credentials here — basic-auth and token auth use different
-      // mechanisms, so a 401 simply means the server responded (credentials will be
-      // verified on the first real API call).
-
-      if (process.env.NODERED_SKIP_CREDENTIAL_VALIDATION !== 'true') {
-        try {
-          await axios.get(`${nodeRedUrl}/`, {
-            timeout: 5000,
-            validateStatus: () => true, // accept any HTTP status — 401 means server is up
-            httpsAgent: new (await import('https')).default.Agent({ rejectUnauthorized: false }),
-          });
-        } catch {
-          sendError('כתובת ה-Node-RED אינה נגישה — בדוק שה-URL נכון');
-          return;
-        }
+      // Require S256 explicitly
+      if (!code_challenge_method || code_challenge_method !== 'S256') {
+        sendError('code_challenge_method must be S256');
+        return;
       }
 
-      // Issue authorization code with embedded Node-RED credentials
+      // Owner gate — fail closed when no (strong enough) secret is configured
+      const expectedSecret = getOwnerSecret();
+      if (!expectedSecret) {
+        console.warn(
+          `[AUTH POST] refused: OAUTH_OWNER_SECRET is not set or shorter than ${MIN_OWNER_SECRET_LENGTH} chars client_id=${logValue(client_id)} ip=${logValue(clientIp)}`
+        );
+        sendError('ההתחברות מושבתת בשרת הזה', 503);
+        return;
+      }
+
+      if (this.isLockedOut(clientIp)) {
+        console.warn(
+          `[AUTH POST] locked out after repeated failures client_id=${logValue(client_id)} ip=${logValue(clientIp)}`
+        );
+        sendError('יותר מדי ניסיונות שגויים, נסה שוב מאוחר יותר', 429);
+        return;
+      }
+
+      if (!owner_secret || !ownerSecretMatches(owner_secret, expectedSecret)) {
+        this.recordFailedAttempt(clientIp);
+        console.warn(
+          `[AUTH POST] failed owner secret client_id=${logValue(client_id)} ip=${logValue(clientIp)}`
+        );
+        sendError('סיסמה שגויה', 401);
+        return;
+      }
+
+      this.clearFailedAttempts(clientIp);
+
+      // Issue authorization code (no embedded credentials)
       const authCode = this.createAuthorizationCode({
         clientId: client_id,
         redirectUri: redirect_uri,
-        userId: 'mcp-user',
+        userId: 'mcp-owner',
         scopes: scope ? scope.split(' ') : ['mcp:read', 'mcp:write'],
         codeChallenge: code_challenge,
         codeChallengeMethod: 'S256',
-        nodeRedCredentials: credentials,
       });
 
       const callbackParams = new URLSearchParams({ code: authCode.code });
       if (state) callbackParams.set('state', state);
       const callbackUrl = `${redirect_uri}?${callbackParams.toString()}`;
-      console.log('[AUTH POST] success');
+      console.log(`[AUTH POST] success client_id=${logValue(client_id)} ip=${logValue(clientIp)}`);
 
       if (wantsJson) {
         res.json({ redirect_to: callbackUrl });

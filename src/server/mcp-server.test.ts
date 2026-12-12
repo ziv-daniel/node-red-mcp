@@ -1675,6 +1675,36 @@ describe('McpNodeRedServer', () => {
       expect(result.content).toBeDefined();
     });
 
+    it('callToolPublic rejects per-request credentials for a foreign Node-RED host', async () => {
+      await expect(
+        mcpServer.callToolPublic(
+          'get_flows',
+          {},
+          { url: 'https://attacker.example', authType: 'bearer', token: 't' }
+        )
+      ).rejects.toThrow('Node-RED target is not allowed');
+    });
+
+    it('callToolPublic rejects an empty token instead of falling back to server credentials', async () => {
+      await expect(
+        mcpServer.callToolPublic(
+          'get_flows',
+          {},
+          { url: 'http://localhost:1880', authType: 'bearer', token: '' }
+        )
+      ).rejects.toThrow('Node-RED credentials are incomplete');
+    });
+
+    it('callToolPublic rejects basic auth without a password', async () => {
+      await expect(
+        mcpServer.callToolPublic(
+          'get_flows',
+          {},
+          { url: 'http://localhost:1880', authType: 'basic', username: 'admin' }
+        )
+      ).rejects.toThrow('Node-RED credentials are incomplete');
+    });
+
     it('should expose listResources method', async () => {
       const result = await mcpServer.listResources();
 
