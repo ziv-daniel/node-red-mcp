@@ -7,16 +7,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] - 2025-11-22
+## [Unreleased]
+
+## [2.1.0] - 2026-12-24
+
+### Security
+
+- Sign-in to the HTTP connector was tightened. Everyone running the server in
+  HTTP mode (`MCP_TRANSPORT=http` or `both`, or `HTTP_ENABLED=true`) should
+  upgrade. Servers that only use stdio are not affected.
 
 ### Changed
 
 - **Claude.ai connector sign-in uses your Node-RED login**: the OAuth sign-in
   page asks for the Node-RED username and password (or an API token) and checks
-  it live against `NODERED_URL`; tool calls run with that login. The separate
-  owner passphrase (`OAUTH_OWNER_SECRET`) is gone. A Node-RED with no login
-  enabled can't be used for this sign-in. OAuth tokens that carry no Node-RED
-  login are refused.
+  it live against `NODERED_URL`; tool calls run with that login. The page no
+  longer asks for a Node-RED address. A Node-RED with no login enabled can't be
+  used for this sign-in. Connected Claude.ai users sign in again once after the
+  upgrade. Builds from `main` that used `OAUTH_OWNER_SECRET` can remove it.
 
 ### Added
 
@@ -27,6 +35,26 @@ and this project adheres to
 - **Sign-ins kept across restarts**: Claude.ai connector sign-ins are saved to
   `./data/oauth-store.json` (optional `OAUTH_STORE_FILE`), encrypted with
   `JWT_SECRET`, so a restart or redeploy doesn't force a new sign-in.
+- **Audit log**: sign-ins, token events, client registration, tool calls and
+  rejected requests are written to stdout as one JSON line each, marked
+  `"audit": true`. Secrets, tokens and tool arguments are never logged.
+
+### Fixed
+
+- **Requests stay with the signed-in person**: tool calls, semantic search and
+  resource requests always use the Node-RED login of the person who made them,
+  also when several people work at the same time.
+- **`POST /api/mcp/initialize`**: the `resources` list is returned to signed-in
+  callers only. Without a sign-in the endpoint still answers, with an empty
+  list. Invalid credentials get a 401.
+- **`install_module` with a version**: the module name and version are sent to
+  Node-RED as separate fields, so installing a specific version works.
+- **Reported version**: the server reports its package version to MCP clients
+  and on its info endpoints instead of a fixed `1.0.0`.
+
+## [2.0.0] - 2026-12-01
+
+### Added
 
 - **`deploy_flow` tool**: Revision-safe replacement of one tab via Admin API v2.
   Requires `expected_rev` from a prior `get_flows` / `get_flow` read (optimistic

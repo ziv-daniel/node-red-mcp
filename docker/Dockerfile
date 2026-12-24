@@ -134,7 +134,7 @@ COPY --from=dependencies --chown=mcpserver:mcpserver /app/node_modules ./node_mo
 
 # Copy built application from builder stage
 COPY --from=builder --chown=mcpserver:mcpserver /app/dist ./dist
-COPY --from=builder --chown=mcpserver:mcpserver /app/package.json ./
+COPY --from=builder --chown=mcpserver:mcpserver /app/package.json /app/LICENSE ./
 
 # Copy configuration files
 COPY --chown=mcpserver:mcpserver docker/docker-entrypoint.sh /usr/local/bin/

@@ -7,6 +7,8 @@ import express from 'express';
 import request from 'supertest';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
+import { packageVersion } from '../version.js';
+
 // Create mock objects with vi.hoisted to ensure they're available before imports
 const { mockSSEHandler, mockNodeRedClient, mockEventListener, mockMcpServer } = vi.hoisted(() => {
   const sseHandler = {
@@ -105,12 +107,7 @@ vi.mock('../utils/auth.js', () => ({
 }));
 
 // Import after mocks
-import {
-  ExpressApp,
-  parseTrustProxy,
-  isClaudeAuthRequired,
-  packageVersion,
-} from './express-app.js';
+import { ExpressApp, parseTrustProxy, isClaudeAuthRequired } from './express-app.js';
 import type { McpNodeRedServer } from './mcp-server.js';
 
 describe('ExpressApp', () => {
@@ -312,6 +309,26 @@ describe('ExpressApp', () => {
         expect(res.body.result).toHaveProperty('protocolVersion', '2025-03-26');
         expect(res.body.result).toHaveProperty('serverInfo');
         expect(res.body.result).toHaveProperty('tools');
+        expect(mockMcpServer.listResources).toHaveBeenCalled();
+      });
+
+      it('answers without a sign-in but reads nothing from Node-RED', async () => {
+        mockMcpServer.listResources.mockClear();
+        const res = await request(app).post('/api/mcp/initialize').send({ jsonrpc: '2.0', id: 1 });
+
+        expect(res.status).toBe(200);
+        expect(res.body.result.tools).toBeDefined();
+        expect(res.body.result.resources).toEqual([]);
+        expect(mockMcpServer.listResources).not.toHaveBeenCalled();
+      });
+
+      it('refuses invalid credentials', async () => {
+        const res = await request(app)
+          .post('/api/mcp/initialize')
+          .set('Authorization', 'Bearer not-a-valid-token')
+          .send({ jsonrpc: '2.0', id: 1 });
+
+        expect(res.status).toBe(401);
       });
     });
 

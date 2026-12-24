@@ -1154,6 +1154,28 @@ describe('Node-RED login sign-in', () => {
     }
   });
 
+  it('lists and reads resources with the sign-in login on every endpoint', async () => {
+    const accessToken = await getAccessToken(NR_LOGIN);
+    const send = (path: string, method: string, params = {}) =>
+      request(app)
+        .post(path)
+        .set('Authorization', `Bearer ${accessToken}`)
+        .send({ jsonrpc: '2.0', method, params, id: 10 });
+
+    for (const path of ['/mcp', '/messages', '/api/events']) {
+      mockMcpServer.listResources.mockClear();
+      mockMcpServer.readResource.mockClear();
+      expect((await send(path, 'resources/list')).status).toBe(200);
+      expect((await send(path, 'resources/read', { uri: 'nodered://flows' })).status).toBe(200);
+      expect(mockMcpServer.listResources).toHaveBeenCalledWith(NR_CREDENTIALS);
+      expect(mockMcpServer.readResource).toHaveBeenCalledWith('nodered://flows', NR_CREDENTIALS);
+    }
+
+    mockMcpServer.listResources.mockClear();
+    expect((await send('/api/mcp/initialize', 'initialize')).status).toBe(200);
+    expect(mockMcpServer.listResources).toHaveBeenCalledWith(NR_CREDENTIALS);
+  });
+
   it('refuses an OAuth token that carries no Node-RED login', async () => {
     const internal = expressApp.oauthServer;
     const token = internal.createAccessToken({

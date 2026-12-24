@@ -2,6 +2,8 @@
  * Main MCP Server implementation for Node-RED integration
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
+
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import {
   ListResourcesRequestSchema,
@@ -13,7 +15,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 
 import { promptRegistry } from '../prompts/index.js';
-import { createEmbeddingProvider } from '../services/embedding-provider.js';
+import { createEmbeddingProvider, EmbeddingProvider } from '../services/embedding-provider.js';
 import { NodeErrorChecker } from '../services/node-error-checker.js';
 import {
   NodeRedAPIClient,
@@ -42,6 +44,7 @@ import {
   validateRequired,
   validateTypes,
 } from '../utils/error-handling.js';
+import { packageVersion } from '../version.js';
 
 import {
   applyPagination,
@@ -236,15 +239,22 @@ function semanticConfigFromEnv(): NonNullable<McpServerConfig['semantic']> {
 
 export class McpNodeRedServer {
   private server: Server;
-  private nodeRedClient: NodeRedAPIClient;
+  // The server's own Node-RED login. Request code reads `nodeRedClient` and
+  // `semanticIndex` instead, which follow the signed-in caller.
+  private readonly serverClient: NodeRedAPIClient;
+  private readonly serverSemanticIndex: SemanticFlowIndex;
+  private readonly embeddingProvider: EmbeddingProvider;
+  private readonly caller = new AsyncLocalStorage<{
+    client: NodeRedAPIClient;
+    semanticIndex: SemanticFlowIndex;
+  }>();
   private sseHandler: SSEHandler;
   private config: McpServerConfig;
-  private semanticIndex: SemanticFlowIndex;
 
   constructor(config: Partial<McpServerConfig> = {}) {
     this.config = {
       name: process.env.MCP_SERVER_NAME || 'nodered-mcp-server',
-      version: process.env.MCP_SERVER_VERSION || '1.0.0',
+      version: process.env.MCP_SERVER_VERSION || packageVersion,
       capabilities: {
         tools: true,
         resources: true,
@@ -283,15 +293,24 @@ export class McpNodeRedServer {
       }
     );
 
-    this.nodeRedClient = new NodeRedAPIClient(this.config.nodeRed);
+    this.serverClient = new NodeRedAPIClient(this.config.nodeRed);
+    this.embeddingProvider = createEmbeddingProvider(this.config.semantic);
     this.sseHandler = new SSEHandler(this.config.sse);
-    this.semanticIndex = new SemanticFlowIndex(
-      this.nodeRedClient,
-      createEmbeddingProvider(this.config.semantic),
+    this.serverSemanticIndex = new SemanticFlowIndex(
+      this.serverClient,
+      this.embeddingProvider,
       this.config.semantic?.indexTtlMs
     );
 
     this.setupHandlers();
+  }
+
+  private get nodeRedClient(): NodeRedAPIClient {
+    return this.caller.getStore()?.client ?? this.serverClient;
+  }
+
+  private get semanticIndex(): SemanticFlowIndex {
+    return this.caller.getStore()?.semanticIndex ?? this.serverSemanticIndex;
   }
 
   /**
@@ -1586,7 +1605,7 @@ export class McpNodeRedServer {
    * Get Node-RED client instance
    */
   getNodeRedClient(): NodeRedAPIClient {
-    return this.nodeRedClient;
+    return this.serverClient;
   }
 
   /**
@@ -1614,63 +1633,79 @@ export class McpNodeRedServer {
   }
 
   /**
+   * Node-RED client that uses only the caller's login. Credentials may only
+   * target the configured Node-RED instance and must carry their own auth: an
+   * empty token would otherwise make the client fall back to the server's own
+   * env credentials (see NodeRedAPIClient.hasExplicitAuthOverride), and a
+   * foreign URL would receive them.
+   */
+  private clientFor(credentials: NodeRedCredentials): NodeRedAPIClient {
+    let requestedOrigin: string;
+    let configuredOrigin: string;
+    try {
+      requestedOrigin = new URL(credentials.url).origin;
+      configuredOrigin = new URL(process.env.NODERED_URL || 'http://localhost:1880').origin;
+    } catch {
+      throw new Error('Node-RED target is not allowed');
+    }
+    if (requestedOrigin !== configuredOrigin) {
+      throw new Error('Node-RED target is not allowed');
+    }
+    const authHeader =
+      credentials.authType === 'basic'
+        ? credentials.username && credentials.password
+          ? `Basic ${Buffer.from(`${credentials.username}:${credentials.password}`).toString('base64')}`
+          : undefined
+        : credentials.token
+          ? `Bearer ${credentials.token}`
+          : undefined;
+    if (!authHeader) {
+      throw new Error('Node-RED credentials are incomplete');
+    }
+    return new NodeRedAPIClient({
+      baseURL: credentials.url,
+      headers: { Authorization: authHeader },
+    });
+  }
+
+  /**
+   * Run `work` with the caller's Node-RED login, or with the server's own one
+   * when there is none (API key, Basic, JWT and stdio callers). The login is
+   * scoped to this call, so calls that overlap never see each other's.
+   */
+  private async withLogin<T>(
+    credentials: NodeRedCredentials | undefined,
+    work: () => Promise<T>
+  ): Promise<T> {
+    if (!credentials) return work();
+    const client = this.clientFor(credentials);
+    // A fresh index per call: what one login may read is never cached for another.
+    const semanticIndex = new SemanticFlowIndex(client, this.embeddingProvider);
+    return this.caller.run({ client, semanticIndex }, work);
+  }
+
+  /**
    * Public method to call tools (for HTTP API)
    * Accepts optional per-request Node-RED credentials from the OAuth token.
    */
   async callToolPublic(name: string, args: any, nodeRedCredentials?: NodeRedCredentials) {
-    if (nodeRedCredentials) {
-      // Per-request credentials may only target the configured Node-RED instance
-      // and must carry their own auth. An empty token would otherwise make the
-      // client fall back to the server's own env credentials (see
-      // NodeRedAPIClient.hasExplicitAuthOverride), and a foreign URL would receive them.
-      let requestedOrigin: string;
-      let configuredOrigin: string;
-      try {
-        requestedOrigin = new URL(nodeRedCredentials.url).origin;
-        configuredOrigin = new URL(process.env.NODERED_URL || 'http://localhost:1880').origin;
-      } catch {
-        throw new Error('Node-RED target is not allowed');
-      }
-      if (requestedOrigin !== configuredOrigin) {
-        throw new Error('Node-RED target is not allowed');
-      }
-      const authHeader =
-        nodeRedCredentials.authType === 'basic'
-          ? nodeRedCredentials.username && nodeRedCredentials.password
-            ? `Basic ${Buffer.from(`${nodeRedCredentials.username}:${nodeRedCredentials.password}`).toString('base64')}`
-            : undefined
-          : nodeRedCredentials.token
-            ? `Bearer ${nodeRedCredentials.token}`
-            : undefined;
-      if (!authHeader) {
-        throw new Error('Node-RED credentials are incomplete');
-      }
-      const savedClient = this.nodeRedClient;
-      this.nodeRedClient = new NodeRedAPIClient({
-        baseURL: nodeRedCredentials.url,
-        headers: { Authorization: authHeader },
-      });
-      try {
-        return await this.callTool(name, args);
-      } finally {
-        this.nodeRedClient = savedClient;
-      }
-    }
-    return await this.callTool(name, args);
+    return this.withLogin(nodeRedCredentials, () => this.callTool(name, args));
   }
 
   /**
    * Public method to list resources (for HTTP API)
    */
-  async listResources() {
-    return { resources: await this.getResourceList() };
+  async listResources(nodeRedCredentials?: NodeRedCredentials) {
+    return this.withLogin(nodeRedCredentials, async () => ({
+      resources: await this.getResourceList(),
+    }));
   }
 
   /**
    * Public method to read resource (for HTTP API)
    */
-  async readResource(uri: string) {
-    return await this.getResource(uri);
+  async readResource(uri: string, nodeRedCredentials?: NodeRedCredentials) {
+    return this.withLogin(nodeRedCredentials, () => this.getResource(uri));
   }
 
   /**
