@@ -34,7 +34,7 @@ import { SSEHandler } from './sse-handler.js';
 // (`/.well-known/mcp.json`, `/api/info`) already hardcode their own stale
 // copies of this value rather than importing package.json — kept consistent
 // with that existing pattern rather than introducing a new import mechanism.
-export const packageVersion = '2.0.0';
+export const packageVersion = '2.1.0';
 
 /**
  * Value accepted by Express's `trust proxy` setting.
