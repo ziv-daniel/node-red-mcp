@@ -32,6 +32,7 @@
     "lint:fix": "eslint src/**/*.ts --fix",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
+    "check:changed": "bash scripts/check-changed.sh",
     "quality": "yarn type-check && yarn lint && yarn format:check",
     "test": "vitest run",
     "test:watch": "vitest",
