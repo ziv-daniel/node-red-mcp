@@ -41,6 +41,12 @@ and this project adheres to
 
 ### Fixed
 
+- **Requests stay with the signed-in person**: tool calls, semantic search and
+  resource requests always use the Node-RED login of the person who made them,
+  also when several people work at the same time.
+- **`POST /api/mcp/initialize`**: the `resources` list is returned to signed-in
+  callers only. Without a sign-in the endpoint still answers, with an empty
+  list. Invalid credentials get a 401.
 - **`install_module` with a version**: the module name and version are sent to
   Node-RED as separate fields, so installing a specific version works.
 - **Reported version**: the server reports its package version to MCP clients

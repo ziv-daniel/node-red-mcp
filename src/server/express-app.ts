@@ -212,6 +212,14 @@ export class ExpressApp {
     res.status(401).json({ error: 'Authentication required' });
   };
 
+  /** Anonymous requests pass through; a request that sends credentials must be valid. */
+  private optionalAuth = (req: Request, res: Response, next: NextFunction): void => {
+    if (req.headers.authorization || req.headers['x-api-key']) {
+      return this.requireAuth(req, res, next);
+    }
+    next();
+  };
+
   /**
    * Which auth scheme a request tried, without any of its values.
    */
@@ -625,12 +633,15 @@ export class ExpressApp {
               break;
 
             case 'resources/list':
-              result = await this.mcpServer.listResources();
+              result = await this.mcpServer.listResources(this.oauthNodeRedCredentials(req));
               break;
 
             case 'resources/read':
               if (!params?.uri) throw new Error('Resource URI required');
-              result = await this.mcpServer.readResource(params.uri as string);
+              result = await this.mcpServer.readResource(
+                params.uri as string,
+                this.oauthNodeRedCredentials(req)
+              );
               break;
 
             case 'prompts/list':
@@ -776,12 +787,16 @@ export class ExpressApp {
     // MCP initialization endpoint
     this.app.post(
       '/api/mcp/initialize',
+      this.optionalAuth,
       asyncHandler(async (req: Request, res: Response) => {
         const { jsonrpc = '2.0', id = 1 } = req.body;
 
         try {
           const tools = await this.mcpServer.listTools();
-          const resources = await this.mcpServer.listResources();
+          // Resources come from Node-RED, so only a signed-in caller gets them.
+          const resources = (req as AuthRequest).auth?.isAuthenticated
+            ? await this.mcpServer.listResources(this.oauthNodeRedCredentials(req))
+            : { resources: [] };
           const prompts = await this.mcpServer.listPrompts();
 
           const response = {
@@ -1019,14 +1034,17 @@ export class ExpressApp {
               break;
 
             case 'resources/list':
-              result = await this.mcpServer.listResources();
+              result = await this.mcpServer.listResources(this.oauthNodeRedCredentials(req));
               break;
 
             case 'resources/read':
               if (!params?.uri) {
                 throw new Error('Resource URI is required');
               }
-              result = await this.mcpServer.readResource(params.uri);
+              result = await this.mcpServer.readResource(
+                params.uri,
+                this.oauthNodeRedCredentials(req)
+              );
               break;
 
             case 'prompts/list':
@@ -1116,14 +1134,17 @@ export class ExpressApp {
               break;
 
             case 'resources/list':
-              result = await this.mcpServer.listResources();
+              result = await this.mcpServer.listResources(this.oauthNodeRedCredentials(req));
               break;
 
             case 'resources/read':
               if (!params?.uri) {
                 throw new Error('Resource URI is required');
               }
-              result = await this.mcpServer.readResource(params.uri);
+              result = await this.mcpServer.readResource(
+                params.uri,
+                this.oauthNodeRedCredentials(req)
+              );
               break;
 
             case 'prompts/list':
