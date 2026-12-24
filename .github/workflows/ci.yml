@@ -52,7 +52,14 @@ jobs:
         run: yarn format:check
 
       - name: 🔒 Security audit
-        run: yarn audit --groups dependencies
+        # Job logs are public, so the report itself is not printed. Run the same
+        # command locally to see it.
+        run: |
+          if yarn npm audit --environment production > /dev/null 2>&1; then
+            echo "Security audit finished with exit code 0."
+          else
+            echo "::warning::Security audit exited with a non-zero code. Run 'yarn npm audit --environment production' locally."
+          fi
         continue-on-error: true
 
       # SonarCloud disabled - requires sonar-project.properties configuration
