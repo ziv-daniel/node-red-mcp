@@ -277,6 +277,16 @@ export class ExpressApp {
     return credentials;
   }
 
+  /** List resources with the caller's Node-RED login. */
+  private async listResourcesFor(req: Request) {
+    return this.mcpServer.listResources(this.oauthNodeRedCredentials(req));
+  }
+
+  /** Read a resource with the caller's Node-RED login. */
+  private async readResourceFor(req: Request, uri: string) {
+    return this.mcpServer.readResource(uri, this.oauthNodeRedCredentials(req));
+  }
+
   /**
    * Run an MCP tool and write one audit event with its outcome. Tool
    * arguments and results are never logged.
@@ -633,15 +643,12 @@ export class ExpressApp {
               break;
 
             case 'resources/list':
-              result = await this.mcpServer.listResources(this.oauthNodeRedCredentials(req));
+              result = await this.listResourcesFor(req);
               break;
 
             case 'resources/read':
               if (!params?.uri) throw new Error('Resource URI required');
-              result = await this.mcpServer.readResource(
-                params.uri as string,
-                this.oauthNodeRedCredentials(req)
-              );
+              result = await this.readResourceFor(req, params.uri as string);
               break;
 
             case 'prompts/list':
@@ -795,7 +802,7 @@ export class ExpressApp {
           const tools = await this.mcpServer.listTools();
           // Resources come from Node-RED, so only a signed-in caller gets them.
           const resources = (req as AuthRequest).auth?.isAuthenticated
-            ? await this.mcpServer.listResources(this.oauthNodeRedCredentials(req))
+            ? await this.listResourcesFor(req)
             : { resources: [] };
           const prompts = await this.mcpServer.listPrompts();
 
@@ -1034,17 +1041,14 @@ export class ExpressApp {
               break;
 
             case 'resources/list':
-              result = await this.mcpServer.listResources(this.oauthNodeRedCredentials(req));
+              result = await this.listResourcesFor(req);
               break;
 
             case 'resources/read':
               if (!params?.uri) {
                 throw new Error('Resource URI is required');
               }
-              result = await this.mcpServer.readResource(
-                params.uri,
-                this.oauthNodeRedCredentials(req)
-              );
+              result = await this.readResourceFor(req, params.uri);
               break;
 
             case 'prompts/list':
@@ -1134,17 +1138,14 @@ export class ExpressApp {
               break;
 
             case 'resources/list':
-              result = await this.mcpServer.listResources(this.oauthNodeRedCredentials(req));
+              result = await this.listResourcesFor(req);
               break;
 
             case 'resources/read':
               if (!params?.uri) {
                 throw new Error('Resource URI is required');
               }
-              result = await this.mcpServer.readResource(
-                params.uri,
-                this.oauthNodeRedCredentials(req)
-              );
+              result = await this.readResourceFor(req, params.uri);
               break;
 
             case 'prompts/list':
