@@ -7,6 +7,8 @@ import express from 'express';
 import request from 'supertest';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
+import { packageVersion } from '../version.js';
+
 // Create mock objects with vi.hoisted to ensure they're available before imports
 const { mockSSEHandler, mockNodeRedClient, mockEventListener, mockMcpServer } = vi.hoisted(() => {
   const sseHandler = {
@@ -105,12 +107,7 @@ vi.mock('../utils/auth.js', () => ({
 }));
 
 // Import after mocks
-import {
-  ExpressApp,
-  parseTrustProxy,
-  isClaudeAuthRequired,
-  packageVersion,
-} from './express-app.js';
+import { ExpressApp, parseTrustProxy, isClaudeAuthRequired } from './express-app.js';
 import type { McpNodeRedServer } from './mcp-server.js';
 
 describe('ExpressApp', () => {

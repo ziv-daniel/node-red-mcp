@@ -44,6 +44,7 @@ import {
   validateRequired,
   validateTypes,
 } from '../utils/error-handling.js';
+import { packageVersion } from '../version.js';
 
 import {
   applyPagination,
@@ -253,7 +254,7 @@ export class McpNodeRedServer {
   constructor(config: Partial<McpServerConfig> = {}) {
     this.config = {
       name: process.env.MCP_SERVER_NAME || 'nodered-mcp-server',
-      version: process.env.MCP_SERVER_VERSION || '1.0.0',
+      version: process.env.MCP_SERVER_VERSION || packageVersion,
       capabilities: {
         tools: true,
         resources: true,

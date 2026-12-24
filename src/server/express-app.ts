@@ -24,17 +24,12 @@ import {
   asyncHandler,
   ValidationError,
 } from '../utils/error-handling.js';
+import { packageVersion } from '../version.js';
 
 import { McpNodeRedServer } from './mcp-server.js';
 import { OAuthServer } from './oauth-server.js';
 import { SessionManager } from './session-manager.js';
 import { SSEHandler } from './sse-handler.js';
-
-// Mirrors package.json's "version" field. Other endpoints in this file
-// (`/.well-known/mcp.json`, `/api/info`) already hardcode their own stale
-// copies of this value rather than importing package.json — kept consistent
-// with that existing pattern rather than introducing a new import mechanism.
-export const packageVersion = '2.1.0';
 
 /**
  * Value accepted by Express's `trust proxy` setting.
@@ -889,7 +884,7 @@ export class ExpressApp {
             'Cache-Control': 'no-cache',
             Connection: 'keep-alive',
             'X-MCP-Server': 'nodered-mcp-server',
-            'X-MCP-Version': '1.0.0',
+            'X-MCP-Version': packageVersion,
             'X-MCP-Protocol': '2025-03-26',
           });
 

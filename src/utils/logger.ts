@@ -6,6 +6,8 @@
 import pino from 'pino';
 import pinoPretty from 'pino-pretty';
 
+import { packageVersion } from '../version.js';
+
 import { appConfig } from './config.js';
 
 // Custom log levels for MCP operations
@@ -34,7 +36,7 @@ function createLogger() {
       pid: process.pid,
       hostname: process.env.HOSTNAME || 'localhost',
       service: 'mcp-nodered-server',
-      version: process.env.npm_package_version || '1.0.0',
+      version: process.env.npm_package_version || packageVersion,
     },
 
     // High-resolution timestamps
