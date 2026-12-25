@@ -414,7 +414,7 @@ describe('NodeRedWsClient', () => {
   it.each([
     ['at once without a token', undefined, []],
     ['after the login with a token', 'test-token', [{ auth: 'test-token' }]],
-  ])('asks for the current run state %s', async (_name, token, before) => {
+  ])('asks for the current state %s', async (_name, token, before) => {
     vi.mocked(resolveNodeRedAuthToken).mockResolvedValue(token);
     const { wss, port, close } = await startWsServer();
     const received: unknown[] = [];
@@ -433,7 +433,11 @@ describe('NodeRedWsClient', () => {
     client.connect();
 
     await vi.waitFor(() =>
-      expect(received).toEqual([...before, { subscribe: 'notification/runtime-state' }])
+      expect(received).toEqual([
+        ...before,
+        { subscribe: 'notification/runtime-state' },
+        { subscribe: 'status/#' },
+      ])
     );
     client.disconnect();
     await close();

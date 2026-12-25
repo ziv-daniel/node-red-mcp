@@ -10,6 +10,8 @@ import { describeErrorForLog } from '../utils/safe-log.js';
 
 /** A node that keeps failing is reported at once, then at most this often. */
 const REPEAT_WINDOW_MS = 60_000;
+/** A deploy disconnects nodes for a moment, so only a state that lasts is reported. */
+const SETTLE_MS = 10_000;
 const MAX_MESSAGE_LENGTH = 500;
 /** Node-RED's log level for errors; warnings and debug output use other levels. */
 const ERROR_LEVEL = 20;
@@ -32,6 +34,18 @@ const deployFinishedSchema = z.object({
   missingNodeTypes: z.array(z.string()).describe('Node types that are not installed'),
 });
 
+const connectionSchema = z.object({
+  flowId: z.string().describe('Flow (tab) the nodes are on'),
+  nodes: z.array(z.object({ nodeId: z.string(), nodeName: z.string(), nodeType: z.string() })),
+});
+
+/** A node that lost its connection, until it is back and that was reported. */
+interface Connection {
+  down: boolean;
+  reportedDown: boolean;
+  since: number;
+}
+
 const asRecord = (value: unknown): Record<string, unknown> =>
   typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};
 const asString = (value: unknown): string => (typeof value === 'string' ? value : '');
@@ -47,6 +61,21 @@ function errorText(msg: unknown): string {
     }
   }
   return text.slice(0, MAX_MESSAGE_LENGTH);
+}
+
+/** Find a node, also one inside a subflow, whose id is `<instance>-<node>`. */
+function findNode(flows: Record<string, unknown>[], id: string) {
+  const byId = (wanted: string | undefined) => flows.find(entry => entry.id === wanted);
+  const node = byId(id) ?? byId(id.split('-').at(-1));
+  const onTab = byId(id) ?? byId(id.split('-')[0]);
+  return {
+    flowId: asString(onTab?.z),
+    node: {
+      nodeId: asString(node?.id) || id,
+      nodeName: asString(node?.name),
+      nodeType: asString(node?.type),
+    },
+  };
 }
 
 export class NodeRedEvents {
@@ -72,6 +101,30 @@ export class NodeRedEvents {
     payloadSchema: deployFinishedSchema,
   });
 
+  private readonly disconnected = this.extension.registerEvent('node.disconnected', {
+    emitOnly: true,
+    description:
+      'Nodes lost their connection, for example to an MQTT broker, and did not get it back within 10 seconds. One event for each flow.',
+    inputSchema: z.object({
+      flowId: z.string().optional().describe('Only nodes on this flow (tab)'),
+    }),
+    payloadSchema: connectionSchema,
+    match: (_ctx, event, { flowId }) => flowId === undefined || event.data.flowId === flowId,
+  });
+
+  private readonly reconnected = this.extension.registerEvent('node.reconnected', {
+    emitOnly: true,
+    description: 'Nodes that node.disconnected reported are connected again.',
+    inputSchema: z.object({
+      flowId: z.string().optional().describe('Only nodes on this flow (tab)'),
+    }),
+    payloadSchema: connectionSchema,
+    match: (_ctx, event, { flowId }) => flowId === undefined || event.data.flowId === flowId,
+  });
+
+  private readonly connections = new Map<string, Connection>();
+  private settleTimer: ReturnType<typeof setTimeout> | null = null;
+
   /** Nodes that failed in the last window, with what is still to be reported. */
   private readonly failing = new Map<
     string,
@@ -79,11 +132,16 @@ export class NodeRedEvents {
   >();
   private runtime = { flowsRunning: true, missingNodeTypes: [] as string[] };
 
+  /** `getFlows` returns Node-RED's flat list of flows and nodes. */
+  constructor(private readonly getFlows: () => Promise<unknown[]>) {}
+
   /** Take one message of Node-RED's /comms connection. */
   handle(topic: string, data: unknown): void {
     const fields = asRecord(data);
     if (topic === 'debug') {
       if (fields.level === ERROR_LEVEL) this.onError(fields);
+    } else if (topic.startsWith('status/')) {
+      this.onStatus(topic.slice('status/'.length), fields);
     } else if (topic === 'notification/runtime-state') {
       // Without a state, the message only sets or clears a warning in the editor.
       if (typeof fields.state !== 'string') return;
@@ -100,8 +158,11 @@ export class NodeRedEvents {
     }
   }
 
-  /** Stop the timers; errors still waiting for their window are dropped. */
+  /** Stop the timers; what was still waiting to be reported is dropped. */
   stop(): void {
+    if (this.settleTimer) clearTimeout(this.settleTimer);
+    this.settleTimer = null;
+    this.connections.clear();
     for (const { timer } of this.failing.values()) clearTimeout(timer);
     this.failing.clear();
   }
@@ -127,6 +188,65 @@ export class NodeRedEvents {
     }
     this.failing.set(key, { timer: this.startWindow(key), pending: null });
     void this.flowError.emit({ data: error });
+  }
+
+  private onStatus(id: string, { text, fill }: Record<string, unknown>): void {
+    // The text is a word, or the key of a translation such as `common.status.connected`.
+    const down = /\b(dis|not[- ])connected\b/i.test(asString(text));
+    const up = !down && (fill === 'green' || /\bconnected\b/i.test(asString(text)));
+    const known = this.connections.get(id);
+    // Any other status, such as "connecting", says nothing new.
+    if (down === up || (!known && up) || known?.down === down) return;
+    this.connections.set(id, {
+      down,
+      reportedDown: known?.reportedDown ?? false,
+      since: Date.now(),
+    });
+    this.settle();
+  }
+
+  private settle(): void {
+    this.settleTimer ??= setTimeout(() => {
+      this.settleTimer = null;
+      void this.reportConnections();
+    }, SETTLE_MS).unref();
+  }
+
+  /** Report the nodes whose connection changed and then stayed that way. */
+  private async reportConnections(): Promise<void> {
+    // Node-RED itself may be down. Wait for it, as its nodes may return with it.
+    const answer = await this.getFlows().catch(() => null);
+    if (!answer) {
+      this.settle();
+      return;
+    }
+    const flows = answer.map(asRecord);
+    const changed = { down: [] as string[], up: [] as string[] };
+    for (const [id, connection] of this.connections) {
+      const { down, reportedDown, since } = connection;
+      if (down !== reportedDown) {
+        if (Date.now() - since < SETTLE_MS) {
+          this.settle();
+          continue;
+        }
+        changed[down ? 'down' : 'up'].push(id);
+        connection.reportedDown = down;
+      }
+      if (!down) this.connections.delete(id);
+    }
+    for (const [event, ids] of [
+      [this.disconnected, changed.down],
+      [this.reconnected, changed.up],
+    ] as const) {
+      const byFlow = new Map<string, z.infer<typeof connectionSchema>>();
+      for (const id of ids) {
+        const { flowId, node } = findNode(flows, id);
+        const data = byFlow.get(flowId) ?? { flowId, nodes: [] };
+        data.nodes.push(node);
+        byFlow.set(flowId, data);
+      }
+      for (const data of byFlow.values()) void event.emit({ data });
+    }
   }
 
   private startWindow(key: string): ReturnType<typeof setTimeout> {

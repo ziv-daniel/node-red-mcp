@@ -249,7 +249,10 @@ export interface McpOperations {
 export class McpNodeRedServer {
   private server: Server;
   /** Set with `MCP_EVENTS=true`: events that clients may subscribe to. */
-  readonly events = process.env.MCP_EVENTS === 'true' ? new NodeRedEvents() : undefined;
+  readonly events =
+    process.env.MCP_EVENTS === 'true'
+      ? new NodeRedEvents(() => this.serverClient.getFlows())
+      : undefined;
   // The server's own Node-RED login. Request code reads `nodeRedClient` and
   // `semanticIndex` instead, which follow the signed-in caller.
   private readonly serverClient: NodeRedAPIClient;

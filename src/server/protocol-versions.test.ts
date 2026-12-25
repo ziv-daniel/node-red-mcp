@@ -210,6 +210,8 @@ describe('protocol versions', () => {
         expect((await list).events.map(({ name }: { name: string }) => name)).toEqual([
           'flow.error',
           'deploy.finished',
+          'node.disconnected',
+          'node.reconnected',
         ]);
       } else {
         await expect(list).rejects.toThrow('Method not found');

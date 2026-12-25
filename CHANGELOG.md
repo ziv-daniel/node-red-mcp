@@ -11,8 +11,8 @@ and this project adheres to
 
 ### Added
 
-- MCP Events: with `MCP_EVENTS=true`, clients can subscribe to `flow.error` and
-  `deploy.finished`. Off by default.
+- MCP Events: with `MCP_EVENTS=true`, clients can subscribe to `flow.error`,
+  `node.disconnected`, `node.reconnected` and `deploy.finished`. Off by default.
 - MCP protocol `2026-07-28`, over HTTP (`/mcp`) and stdio. Clients on earlier
   protocols keep working as before, with nothing to configure. On the new
   protocol the server does not ask for a missing value during a call; the tool
