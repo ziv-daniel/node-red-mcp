@@ -447,6 +447,26 @@ describe('ExpressApp', () => {
     });
   });
 
+  describe('GET /debug/claude-connection', () => {
+    it('requires authentication', async () => {
+      const res = await request(app).get('/debug/claude-connection');
+
+      expect(res.status).toBe(401);
+      expect(res.body).toEqual({ error: 'Authentication required' });
+      expect(mockNodeRedClient.healthCheck).not.toHaveBeenCalled();
+    });
+
+    it('returns connection details to an authenticated client', async () => {
+      const res = await request(app)
+        .get('/debug/claude-connection')
+        .set('x-api-key', 'test-api-key');
+
+      expect(res.status).toBe(200);
+      expect(res.body.request.apiKey).toBe('present');
+      expect(res.body.nodeRed.status).toBe('connected');
+    });
+  });
+
   describe('SSE Endpoints', () => {
     describe('OPTIONS /sse', () => {
       it('should handle CORS preflight', async () => {

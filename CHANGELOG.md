@@ -19,6 +19,8 @@ and this project adheres to
 ### Changed
 
 - The MCP SDK is now version 2 (`@modelcontextprotocol/server`).
+- `GET /debug/claude-connection` needs the same sign-in as the MCP endpoints.
+  `/health` stays open.
 
 ## [2.1.0] - 2026-12-24
 
