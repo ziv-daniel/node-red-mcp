@@ -26,8 +26,22 @@ const error = (over: Record<string, unknown> = {}): Record<string, unknown> => (
   ...over,
 });
 
+const flows = [
+  { id: 'tab1', type: 'tab' },
+  { id: 'tab2', type: 'tab' },
+  { id: 'in', type: 'mqtt in', name: 'Listen', z: 'tab1' },
+  { id: 'out', type: 'mqtt out', name: '', z: 'tab1' },
+  { id: 'far', type: 'mqtt in', name: 'Far', z: 'tab2' },
+  { id: 'instance', type: 'subflow:sub', z: 'tab2' },
+  { id: 'inner', type: 'mqtt in', name: 'Inner', z: 'sub' },
+];
+const DOWN = { fill: 'red', shape: 'ring', text: 'node-red:common.status.disconnected' };
+const CONNECTING = { fill: 'yellow', shape: 'ring', text: 'node-red:common.status.connecting' };
+const UP = { fill: 'green', shape: 'dot', text: 'node-red:common.status.connected' };
+
 describe('NodeRedEvents', () => {
   let events: NodeRedEvents;
+  let nodeRedAnswers: boolean;
   let client: Client;
   let subscriber: EventsClientExtension;
   const subscriptions: EventSubscription[] = [];
@@ -44,8 +58,11 @@ describe('NodeRedEvents', () => {
   };
 
   beforeEach(async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldAdvanceTime: true });
-    events = new NodeRedEvents();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'], shouldAdvanceTime: true });
+    nodeRedAnswers = true;
+    events = new NodeRedEvents(() =>
+      nodeRedAnswers ? Promise.resolve(flows) : Promise.reject(new Error('down'))
+    );
     const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
     serveStdio(
       () => new McpServer({ name: 'test', version: '1.0.0' }, { extensions: [events.extension] }),
@@ -180,5 +197,95 @@ describe('NodeRedEvents', () => {
     await vi.waitFor(() =>
       expect(seen.map(({ flowsRunning }) => flowsRunning)).toEqual([true, false])
     );
+  });
+
+  describe('connections', () => {
+    const status = (data: object, ...ids: string[]): void =>
+      ids.forEach(id => events.handle(`status/${id}`, data));
+
+    it('reports nodes that lose their connection together once for each flow', async () => {
+      const seen = await collect('node.disconnected');
+
+      status(DOWN, 'in', 'out', 'far', 'instance-inner');
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      await vi.waitFor(() =>
+        expect(seen).toEqual([
+          {
+            flowId: 'tab1',
+            nodes: [
+              { nodeId: 'in', nodeName: 'Listen', nodeType: 'mqtt in' },
+              { nodeId: 'out', nodeName: '', nodeType: 'mqtt out' },
+            ],
+          },
+          {
+            flowId: 'tab2',
+            nodes: [
+              { nodeId: 'far', nodeName: 'Far', nodeType: 'mqtt in' },
+              { nodeId: 'inner', nodeName: 'Inner', nodeType: 'mqtt in' },
+            ],
+          },
+        ])
+      );
+    });
+
+    it('says nothing when a deploy disconnects a node for a moment', async () => {
+      const down = await collect('node.disconnected');
+      const up = await collect('node.reconnected');
+
+      status(DOWN, 'in');
+      await vi.advanceTimersByTimeAsync(2_000);
+      status(CONNECTING, 'in');
+      status(UP, 'in');
+      await vi.advanceTimersByTimeAsync(30_000);
+      status(DOWN, 'far');
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      await vi.waitFor(() => expect(down).toHaveLength(1));
+      expect(down[0]).toMatchObject({ flowId: 'tab2' });
+      expect(up).toEqual([]);
+    });
+
+    it('waits for Node-RED when it is down itself', async () => {
+      const seen = await collect('node.disconnected');
+
+      nodeRedAnswers = false;
+      status(DOWN, 'in', 'far');
+      await vi.advanceTimersByTimeAsync(20_000);
+      nodeRedAnswers = true;
+      status(UP, 'in');
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      await vi.waitFor(() => expect(seen).toHaveLength(1));
+      expect(seen[0]).toMatchObject({ flowId: 'tab2', nodes: [{ nodeId: 'far' }] });
+    });
+
+    it('reports a node that is back, and only when its loss was reported', async () => {
+      const down = await collect('node.disconnected', { flowId: 'tab1' });
+      const up = await collect('node.reconnected', { flowId: 'tab1' });
+
+      status(DOWN, 'in');
+      // Retries while the broker is still away change nothing.
+      await vi.advanceTimersByTimeAsync(8_000);
+      status(CONNECTING, 'in');
+      status(DOWN, 'in');
+      await vi.advanceTimersByTimeAsync(2_000);
+      await vi.waitFor(() => expect(down).toHaveLength(1));
+
+      status(UP, 'in', 'out');
+      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.waitFor(() =>
+        expect(up).toEqual([
+          {
+            flowId: 'tab1',
+            nodes: [{ nodeId: 'in', nodeName: 'Listen', nodeType: 'mqtt in' }],
+          },
+        ])
+      );
+
+      status(DOWN, 'in');
+      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.waitFor(() => expect(down).toHaveLength(2));
+    });
   });
 });

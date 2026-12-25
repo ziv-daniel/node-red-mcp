@@ -142,17 +142,21 @@ tab/subflow; a node with neither is treated as a global config node. Prefer
 Set `MCP_EVENTS=true` and a client can be told when something happens in
 Node-RED, instead of asking again and again. Off by default.
 
-| Event             | When                                                                                                        | Arguments |
-| ----------------- | ----------------------------------------------------------------------------------------------------------- | --------- |
-| `flow.error`      | A node reported an error that no Catch node handled. A failing node is reported once a minute, with a count | `flowId?` |
-| `deploy.finished` | Flows were deployed, by anyone. Says whether the flows run and which node types are missing                 | —         |
+| Event               | When                                                                                                         | Arguments |
+| ------------------- | ------------------------------------------------------------------------------------------------------------ | --------- |
+| `flow.error`        | A node reported an error that no Catch node handled. A failing node is reported once a minute, with a count  | `flowId?` |
+| `node.disconnected` | Nodes lost their connection, for example to an MQTT broker, for at least 10 seconds. One event for each flow | `flowId?` |
+| `node.reconnected`  | Nodes that `node.disconnected` reported are connected again                                                  | `flowId?` |
+| `deploy.finished`   | Flows were deployed, by anyone. Says whether the flows run and which node types are missing                  | —         |
 
 The client must support the
 [MCP Events extension](https://github.com/modelcontextprotocol/ext-events),
 which is in beta, on protocol `2026-07-28`. Events work over stdio, and over
 HTTP with an API key, Basic or JWT. They come from the server's own Node-RED
-login, so callers who signed in through OAuth do not get them. Events from
-before a restart of this server are lost.
+login, so callers who signed in through OAuth do not get them. The two
+connection events rely on the node's status saying "connected" or "disconnected"
+in English, as Node-RED's own nodes do. Events from before a restart of this
+server are lost.
 
 ## 🔒 Read-Only Mode
 

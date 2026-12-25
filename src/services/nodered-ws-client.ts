@@ -144,10 +144,14 @@ export class NodeRedWsClient {
     });
   }
 
-  /** Ask whether the flows run now, to catch up on changes since the last connection. */
+  /**
+   * Ask whether the flows run now and for each node's current status, to catch
+   * up on changes since the last connection.
+   */
   private requestCurrentState(): void {
-    if (this.onMessage) {
-      this.ws?.send(JSON.stringify({ subscribe: 'notification/runtime-state' }));
+    if (!this.onMessage) return;
+    for (const subscribe of ['notification/runtime-state', 'status/#']) {
+      this.ws?.send(JSON.stringify({ subscribe }));
     }
   }
 
