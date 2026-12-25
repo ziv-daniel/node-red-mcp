@@ -5,7 +5,7 @@
 # Setup:
 #   cp .env.prod.example .env.prod
 #   # edit .env.prod with your values
-#   docker compose -f docker-compose.prod.yml up -d
+#   docker compose --env-file .env.prod -f docker-compose.prod.yml up -d
 #
 
 services:
@@ -28,7 +28,7 @@ services:
       NODERED_URL: ${NODERED_URL}
 
       # OAuth / public URL (used in discovery metadata + redirect URIs)
-      PUBLIC_URL: ${PUBLIC_URL:-https://mcp.danielshaprvt.work}
+      PUBLIC_URL: ${PUBLIC_URL:-https://mcp.example.com}
 
       # Security
       # Also encrypts the saved Claude.ai sign-ins in /app/data
