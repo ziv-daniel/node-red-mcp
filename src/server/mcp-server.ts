@@ -4,15 +4,15 @@
 
 import { AsyncLocalStorage } from 'node:async_hooks';
 
-import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import {
-  ListResourcesRequestSchema,
-  ListToolsRequestSchema,
-  ListPromptsRequestSchema,
-  CallToolRequestSchema,
-  ReadResourceRequestSchema,
-  GetPromptRequestSchema,
-} from '@modelcontextprotocol/sdk/types.js';
+  Server,
+  type CallToolResult,
+  type GetPromptResult,
+  type ListResourcesResult,
+  type Prompt,
+  type ReadResourceResult,
+  type Tool,
+} from '@modelcontextprotocol/server';
 
 import { promptRegistry } from '../prompts/index.js';
 import { createEmbeddingProvider, EmbeddingProvider } from '../services/embedding-provider.js';
@@ -237,6 +237,13 @@ function semanticConfigFromEnv(): NonNullable<McpServerConfig['semantic']> {
   };
 }
 
+/** How a protocol server runs tools and resources. */
+export interface McpOperations {
+  callTool: (name: string, args: Record<string, unknown>) => Promise<unknown>;
+  listResources: () => Promise<unknown>;
+  readResource: (uri: string) => Promise<unknown>;
+}
+
 export class McpNodeRedServer {
   private server: Server;
   // The server's own Node-RED login. Request code reads `nodeRedClient` and
@@ -248,6 +255,8 @@ export class McpNodeRedServer {
     client: NodeRedAPIClient;
     semanticIndex: SemanticFlowIndex;
   }>();
+  // The connection a tool call came in on, so its questions go back to that client.
+  private readonly connection = new AsyncLocalStorage<Server>();
   private sseHandler: SSEHandler;
   private config: McpServerConfig;
 
@@ -277,7 +286,39 @@ export class McpNodeRedServer {
       ...config,
     };
 
-    this.server = new Server(
+    this.serverClient = new NodeRedAPIClient(this.config.nodeRed);
+    this.embeddingProvider = createEmbeddingProvider(this.config.semantic);
+    this.sseHandler = new SSEHandler(this.config.sse);
+    this.serverSemanticIndex = new SemanticFlowIndex(
+      this.serverClient,
+      this.embeddingProvider,
+      this.config.semantic?.indexTtlMs
+    );
+
+    this.server = this.createServer();
+  }
+
+  private get nodeRedClient(): NodeRedAPIClient {
+    return this.caller.getStore()?.client ?? this.serverClient;
+  }
+
+  private get semanticIndex(): SemanticFlowIndex {
+    return this.caller.getStore()?.semanticIndex ?? this.serverSemanticIndex;
+  }
+
+  /**
+   * Build a protocol server for one connection (stdio) or one request (HTTP).
+   * `operations` replaces how tools and resources run, so the HTTP app can add
+   * the caller's login and the audit log.
+   */
+  createServer(operations: Partial<McpOperations> = {}): Server {
+    const {
+      callTool = (name, args) => this.callTool(name, args),
+      listResources = async () => ({ resources: await this.getResourceList() }),
+      readResource = uri => this.getResource(uri),
+    } = operations;
+
+    const server = new Server(
       {
         name: this.config.name,
         version: this.config.version,
@@ -293,60 +334,41 @@ export class McpNodeRedServer {
       }
     );
 
-    this.serverClient = new NodeRedAPIClient(this.config.nodeRed);
-    this.embeddingProvider = createEmbeddingProvider(this.config.semantic);
-    this.sseHandler = new SSEHandler(this.config.sse);
-    this.serverSemanticIndex = new SemanticFlowIndex(
-      this.serverClient,
-      this.embeddingProvider,
-      this.config.semantic?.indexTtlMs
-    );
-
-    this.setupHandlers();
-  }
-
-  private get nodeRedClient(): NodeRedAPIClient {
-    return this.caller.getStore()?.client ?? this.serverClient;
-  }
-
-  private get semanticIndex(): SemanticFlowIndex {
-    return this.caller.getStore()?.semanticIndex ?? this.serverSemanticIndex;
-  }
-
-  /**
-   * Setup MCP request handlers
-   */
-  private setupHandlers(): void {
     // Tools handlers
-    this.server.setRequestHandler(ListToolsRequestSchema, async () => ({
-      tools: this.getToolDefinitions(),
+    server.setRequestHandler('tools/list', async () => ({
+      tools: this.getToolDefinitions() as Tool[],
     }));
 
-    this.server.setRequestHandler(CallToolRequestSchema, async request => {
+    server.setRequestHandler('tools/call', async request => {
       const { name, arguments: args } = request.params;
-      return await this.callTool(name, args || {});
+      return (await this.connection.run(server, () =>
+        callTool(name, args || {})
+      )) as CallToolResult;
     });
 
     // Resources handlers
-    this.server.setRequestHandler(ListResourcesRequestSchema, async () => ({
-      resources: await this.getResourceList(),
-    }));
+    server.setRequestHandler(
+      'resources/list',
+      async () => (await listResources()) as ListResourcesResult
+    );
 
-    this.server.setRequestHandler(ReadResourceRequestSchema, async request => {
-      const { uri } = request.params;
-      return await this.getResource(uri);
-    });
+    server.setRequestHandler(
+      'resources/read',
+      async request => (await readResource(request.params.uri)) as ReadResourceResult
+    );
 
     // Prompts handlers
-    this.server.setRequestHandler(ListPromptsRequestSchema, async () => ({
+    server.setRequestHandler('prompts/list', async () => ({
       prompts: this.getPromptDefinitions(),
     }));
 
-    this.server.setRequestHandler(GetPromptRequestSchema, async request => {
+    server.setRequestHandler('prompts/get', async request => {
       const { name, arguments: args } = request.params;
       const rendered = await this.getPrompt(name, args || {});
       return { description: rendered.description, messages: rendered.messages };
     });
+
+    return server;
   }
 
   // Raw elicitInput wrapper — single point for the (server as any) cast and try/catch
@@ -356,7 +378,7 @@ export class McpNodeRedServer {
     pick: (content: any) => T | null
   ): Promise<T | null> {
     try {
-      const res = await (this.server as any).elicitInput({
+      const res = await ((this.connection.getStore() ?? this.server) as any).elicitInput({
         mode: 'form',
         message,
         requestedSchema,

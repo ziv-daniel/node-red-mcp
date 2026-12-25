@@ -7,7 +7,7 @@
  * Updated for MCP SDK 1.24.x compatibility
  */
 
-import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { Server } from '@modelcontextprotocol/server';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 import {
@@ -119,7 +119,7 @@ vi.mock('../services/node-error-checker.js', () => ({
 }));
 
 // Mock MCP SDK Server
-vi.mock('@modelcontextprotocol/sdk/server/index.js', () => {
+vi.mock('@modelcontextprotocol/server', () => {
   return {
     Server: class {
       handlers = new Map();

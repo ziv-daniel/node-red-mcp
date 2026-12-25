@@ -2,7 +2,7 @@
  * Main application entry point for MCP Node-RED Server
  */
 
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import dotenv from 'dotenv';
 
 // Load environment variables silently - suppress all dotenv output
@@ -29,9 +29,10 @@ async function main(): Promise<void> {
     await mcpServer.start();
 
     if (transport === 'stdio' || transport === 'both') {
-      // Setup stdio transport
-      const stdinTransport = new StdioServerTransport();
-      await mcpServer.getServer().connect(stdinTransport);
+      // Setup stdio transport; the client picks the protocol version
+      serveStdio(() => mcpServer.createServer(), {
+        onerror: error => console.error(`stdio error: ${describeErrorForLog(error)}`),
+      });
     }
 
     if (httpEnabled || transport === 'http' || transport === 'both') {

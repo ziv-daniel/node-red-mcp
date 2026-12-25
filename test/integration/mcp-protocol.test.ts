@@ -65,7 +65,7 @@ vi.mock('../../src/server/sse-handler.js', () => ({
 }));
 
 // Mock MCP SDK Server
-vi.mock('@modelcontextprotocol/sdk/server/index.js', () => ({
+vi.mock('@modelcontextprotocol/server', () => ({
   Server: class {
     handlers = new Map();
     setRequestHandler = vi.fn((schema: any, handler: any) => {
