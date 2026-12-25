@@ -192,7 +192,7 @@ export class NodeRedEvents {
 
   private onStatus(id: string, { text, fill }: Record<string, unknown>): void {
     // The text is a word, or the key of a translation such as `common.status.connected`.
-    const down = /\bdisconnected\b/i.test(asString(text));
+    const down = /\b(dis|not[- ])connected\b/i.test(asString(text));
     const up = !down && (fill === 'green' || /\bconnected\b/i.test(asString(text)));
     const known = this.connections.get(id);
     // Any other status, such as "connecting", says nothing new.

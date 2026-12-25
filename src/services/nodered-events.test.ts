@@ -229,6 +229,18 @@ describe('NodeRedEvents', () => {
       );
     });
 
+    it('takes "not connected" for a lost connection', async () => {
+      const down = await collect('node.disconnected');
+      const up = await collect('node.reconnected');
+
+      status({ fill: 'red', shape: 'ring', text: 'node-red:common.status.not-connected' }, 'in');
+      status({ fill: 'red', shape: 'ring', text: 'Not connected' }, 'far');
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      await vi.waitFor(() => expect(down).toHaveLength(2));
+      expect(up).toEqual([]);
+    });
+
     it('says nothing when a deploy disconnects a node for a moment', async () => {
       const down = await collect('node.disconnected');
       const up = await collect('node.reconnected');
