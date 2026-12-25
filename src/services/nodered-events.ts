@@ -85,6 +85,8 @@ export class NodeRedEvents {
     if (topic === 'debug') {
       if (fields.level === ERROR_LEVEL) this.onError(fields);
     } else if (topic === 'notification/runtime-state') {
+      // Without a state, the message only sets or clears a warning in the editor.
+      if (typeof fields.state !== 'string') return;
       this.runtime = {
         flowsRunning: fields.state === 'start',
         missingNodeTypes: Array.isArray(fields.types)

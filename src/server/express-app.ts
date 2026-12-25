@@ -143,7 +143,7 @@ export class ExpressApp {
       this.sseHandler,
       mcpServer.getNodeRedClient(),
       undefined,
-      (topic, data) => mcpServer.events?.handle(topic, data)
+      mcpServer.events && ((topic, data) => mcpServer.events?.handle(topic, data))
     );
     this.oauthServer = new OAuthServer();
     this.sessionManager = new SessionManager();

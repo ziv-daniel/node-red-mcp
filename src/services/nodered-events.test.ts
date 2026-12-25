@@ -167,4 +167,18 @@ describe('NodeRedEvents', () => {
       ])
     );
   });
+
+  it('keeps the run state when a message only clears a warning', async () => {
+    const seen = await collect('deploy.finished');
+
+    events.handle('notification/runtime-state', {});
+    events.handle('notification/runtime-deploy', { revision: 'r1' });
+    events.handle('notification/runtime-state', { state: 'stop' });
+    events.handle('notification/runtime-state', {});
+    events.handle('notification/runtime-deploy', { revision: 'r2' });
+
+    await vi.waitFor(() =>
+      expect(seen.map(({ flowsRunning }) => flowsRunning)).toEqual([true, false])
+    );
+  });
 });

@@ -110,6 +110,8 @@ export class NodeRedWsClient {
       // the client must send { auth: "<token>" } as its first message.
       if (token) {
         this.ws!.send(JSON.stringify({ auth: token }));
+      } else {
+        this.requestCurrentState();
       }
     });
 
@@ -142,6 +144,13 @@ export class NodeRedWsClient {
     });
   }
 
+  /** Ask whether the flows run now, to catch up on changes since the last connection. */
+  private requestCurrentState(): void {
+    if (this.onMessage) {
+      this.ws?.send(JSON.stringify({ subscribe: 'notification/runtime-state' }));
+    }
+  }
+
   private _scheduleReconnect(): void {
     if (this.stopped) return;
     const delay = this.reconnectDelay;
@@ -161,6 +170,7 @@ export class NodeRedWsClient {
       if (msg.auth === 'ok') {
         this.authFailedLastAttempt = false;
         console.error('NodeRedWsClient: auth ok');
+        this.requestCurrentState();
       } else {
         this.authFailedLastAttempt = true;
         console.error('NodeRedWsClient: auth failed');

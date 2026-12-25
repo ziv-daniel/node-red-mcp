@@ -410,4 +410,32 @@ describe('NodeRedWsClient', () => {
     client.disconnect();
     await close();
   });
+
+  it.each([
+    ['at once without a token', undefined, []],
+    ['after the login with a token', 'test-token', [{ auth: 'test-token' }]],
+  ])('asks for the current run state %s', async (_name, token, before) => {
+    vi.mocked(resolveNodeRedAuthToken).mockResolvedValue(token);
+    const { wss, port, close } = await startWsServer();
+    const received: unknown[] = [];
+    wss.on('connection', (ws: WebSocket) =>
+      ws.on('message', (raw: Buffer) => {
+        const message = JSON.parse(raw.toString()) as { auth?: string };
+        received.push(message);
+        if (message.auth) ws.send(JSON.stringify({ auth: 'ok' }));
+      })
+    );
+    const client = new NodeRedWsClient(mockSSE as unknown as SSEHandler, {
+      baseURL: `http://localhost:${port}`,
+      onMessage: vi.fn(),
+    });
+
+    client.connect();
+
+    await vi.waitFor(() =>
+      expect(received).toEqual([...before, { subscribe: 'notification/runtime-state' }])
+    );
+    client.disconnect();
+    await close();
+  });
 });
