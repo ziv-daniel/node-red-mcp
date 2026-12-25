@@ -22,7 +22,12 @@ export class NodeRedEventListener {
   private isMonitoring = false;
   private lastEventTimestamp: number = Date.now();
 
-  constructor(sseHandler: SSEHandler, nodeRedClient: NodeRedAPIClient, wsClient?: NodeRedWsClient) {
+  constructor(
+    sseHandler: SSEHandler,
+    nodeRedClient: NodeRedAPIClient,
+    wsClient?: NodeRedWsClient,
+    onMessage?: (topic: string, data: unknown) => void
+  ) {
     this.sseHandler = sseHandler;
     if (wsClient) {
       this.wsClient = wsClient;
@@ -36,17 +41,18 @@ export class NodeRedEventListener {
         onEvent: () => {
           this.lastEventTimestamp = Date.now();
         },
+        ...(onMessage ? { onMessage } : {}),
       });
     }
   }
 
   startEventMonitoring(): void {
     if (this.isMonitoring) {
-      console.log('Node-RED event monitoring already started');
+      console.error('Node-RED event monitoring already started');
       return;
     }
 
-    console.log('Starting Node-RED event monitoring (WebSocket)');
+    console.error('Starting Node-RED event monitoring (WebSocket)');
     this.isMonitoring = true;
     this.wsClient.connect();
     this.broadcastRuntimeEvent('start', 'Node-RED event monitoring started');
@@ -55,7 +61,7 @@ export class NodeRedEventListener {
   stopEventMonitoring(): void {
     if (!this.isMonitoring) return;
 
-    console.log('Stopping Node-RED event monitoring');
+    console.error('Stopping Node-RED event monitoring');
     this.isMonitoring = false;
     this.wsClient.disconnect();
     this.broadcastRuntimeEvent('stop', 'Node-RED event monitoring stopped');

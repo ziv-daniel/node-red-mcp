@@ -7,9 +7,11 @@ import { createServer, type Server as HttpServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { EVENTS_EXTENSION_ID } from '@modelcontextprotocol/client/ext/events';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 
 import { ExpressApp } from './express-app.js';
 import { McpNodeRedServer } from './mcp-server.js';
@@ -94,6 +96,28 @@ describe('protocol versions', () => {
       return client;
     };
 
+    /** Accept any Bearer token as an OAuth sign-in with that Node-RED login. */
+    const allowOAuthCallers = (): void => {
+      const { oauthServer } = app as unknown as {
+        oauthServer: {
+          validateToken: (token: string) => unknown;
+          getNodeRedCredentials: (id: string) => unknown;
+        };
+      };
+      vi.spyOn(oauthServer, 'validateToken').mockImplementation(token => ({
+        clientId: 'client',
+        userId: token,
+        scopes: [],
+        credentialId: token,
+      }));
+      vi.spyOn(oauthServer, 'getNodeRedCredentials').mockImplementation(id => ({
+        url: nodeRedUrl,
+        authType: 'basic',
+        username: id,
+        password: `${id}-test`,
+      }));
+    };
+
     beforeEach(async () => {
       app = new ExpressApp(mcp);
       http = createServer(app.getApp());
@@ -151,24 +175,7 @@ describe('protocol versions', () => {
     });
 
     it('runs overlapping 2026-07-28 calls with each caller’s own Node-RED login', async () => {
-      const { oauthServer } = app as unknown as {
-        oauthServer: {
-          validateToken: (token: string) => unknown;
-          getNodeRedCredentials: (id: string) => unknown;
-        };
-      };
-      vi.spyOn(oauthServer, 'validateToken').mockImplementation(token => ({
-        clientId: 'client',
-        userId: token,
-        scopes: [],
-        credentialId: token,
-      }));
-      vi.spyOn(oauthServer, 'getNodeRedCredentials').mockImplementation(id => ({
-        url: nodeRedUrl,
-        authType: 'basic',
-        username: id,
-        password: `${id}-test`,
-      }));
+      allowOAuthCallers();
       const [alice, bob] = await Promise.all([
         connect(true, 'Bearer alice'),
         connect(true, 'Bearer bob'),
@@ -179,6 +186,34 @@ describe('protocol versions', () => {
       expect(aliceFlows).toContain('alice flow');
       expect(bobFlows).toContain('bob flow');
       expect(new Set(callers)).toEqual(new Set(['alice', 'bob']));
+    });
+
+    it.each([
+      ['no events unless MCP_EVENTS is set', undefined, basic('caller'), false],
+      ['events when MCP_EVENTS is set', 'true', basic('caller'), true],
+      ['no events to a caller with their own Node-RED login', 'true', 'Bearer alice', false],
+    ])('offers %s', async (_name, setting, authorization, offered) => {
+      vi.stubEnv('MCP_EVENTS', setting);
+      await stop(http);
+      app = new ExpressApp(new McpNodeRedServer());
+      http = createServer(app.getApp());
+      url = await listen(http);
+      if (authorization.startsWith('Bearer ')) allowOAuthCallers();
+
+      const client = await connect(true, authorization);
+
+      expect(EVENTS_EXTENSION_ID in (client.getServerCapabilities()?.extensions ?? {})).toBe(
+        offered
+      );
+      const list = client.request({ method: 'events/list', params: {} }, z.any());
+      if (offered) {
+        expect((await list).events.map(({ name }: { name: string }) => name)).toEqual([
+          'flow.error',
+          'deploy.finished',
+        ]);
+      } else {
+        await expect(list).rejects.toThrow('Method not found');
+      }
     });
   });
 

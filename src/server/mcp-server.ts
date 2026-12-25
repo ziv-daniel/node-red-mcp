@@ -5,6 +5,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 import {
+  McpServer,
   Server,
   type CallToolResult,
   type GetPromptResult,
@@ -22,6 +23,7 @@ import {
   extractFlowFromFlatFlows,
   summarizeFlatFlows,
 } from '../services/nodered-api.js';
+import { NodeRedEvents } from '../services/nodered-events.js';
 import { SemanticFlowIndex } from '../services/semantic-index.js';
 import {
   McpServerConfig,
@@ -246,6 +248,8 @@ export interface McpOperations {
 
 export class McpNodeRedServer {
   private server: Server;
+  /** Set with `MCP_EVENTS=true`: events that clients may subscribe to. */
+  readonly events = process.env.MCP_EVENTS === 'true' ? new NodeRedEvents() : undefined;
   // The server's own Node-RED login. Request code reads `nodeRedClient` and
   // `semanticIndex` instead, which follow the signed-in caller.
   private readonly serverClient: NodeRedAPIClient;
@@ -309,30 +313,31 @@ export class McpNodeRedServer {
   /**
    * Build a protocol server for one connection (stdio) or one request (HTTP).
    * `operations` replaces how tools and resources run, so the HTTP app can add
-   * the caller's login and the audit log.
+   * the caller's login and the audit log. Events come from the server's own
+   * Node-RED login, so `offerEvents` is only for callers who use that login.
    */
-  createServer(operations: Partial<McpOperations> = {}): Server {
+  createServer(operations: Partial<McpOperations> = {}, offerEvents = true): Server {
     const {
       callTool = (name, args) => this.callTool(name, args),
       listResources = async () => ({ resources: await this.getResourceList() }),
       readResource = uri => this.getResource(uri),
     } = operations;
 
-    const server = new Server(
-      {
-        name: this.config.name,
-        version: this.config.version,
-      },
-      {
-        capabilities: {
-          tools: this.config.capabilities.tools ? {} : undefined,
-          resources: this.config.capabilities.resources ? {} : undefined,
-          prompts: this.config.capabilities.prompts ? {} : undefined,
-          logging: this.config.capabilities.logging ? {} : undefined,
-          elicitation: this.config.capabilities.elicitation !== false ? {} : undefined,
-        } as any,
-      }
-    );
+    const info = { name: this.config.name, version: this.config.version };
+    const options = {
+      capabilities: {
+        tools: this.config.capabilities.tools ? {} : undefined,
+        resources: this.config.capabilities.resources ? {} : undefined,
+        prompts: this.config.capabilities.prompts ? {} : undefined,
+        logging: this.config.capabilities.logging ? {} : undefined,
+        elicitation: this.config.capabilities.elicitation !== false ? {} : undefined,
+      } as any,
+    };
+    // Only McpServer, the wrapper around Server, takes extensions.
+    const server =
+      offerEvents && this.events
+        ? new McpServer(info, { ...options, extensions: [this.events.extension] }).server
+        : new Server(info, options);
 
     // Tools handlers
     server.setRequestHandler('tools/list', async () => ({
@@ -1644,6 +1649,7 @@ export class McpNodeRedServer {
    */
   async stop(): Promise<void> {
     this.sseHandler.destroy();
+    this.events?.stop();
     // Server stopped - logging disabled in stdio mode
   }
 
