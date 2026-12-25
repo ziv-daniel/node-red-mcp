@@ -5,7 +5,7 @@
 # Setup:
 #   cp .env.prod.example .env.prod
 #   # edit .env.prod with your values
-#   docker compose -f docker-compose.prod.yml up -d
+#   docker compose --env-file .env.prod -f docker-compose.prod.yml up -d
 #
 
 services:
