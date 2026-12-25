@@ -155,7 +155,7 @@ beforeEach(async () => {
   process.env.NODE_ENV = 'test';
   process.env.JWT_SECRET = 'test-secret-key-minimum-32-chars-xxxx';
   process.env.NODERED_SKIP_CREDENTIAL_VALIDATION = 'true';
-  process.env.PUBLIC_URL = 'https://mcp-nodered.danielshaprvt.work';
+  process.env.PUBLIC_URL = 'https://mcp-nodered.example.com';
   process.env.CLAUDE_AUTH_REQUIRED = 'true';
 
   const { ExpressApp } = await import('../server/express-app.js');
@@ -759,7 +759,7 @@ describe('CORS Origin Enforcement', () => {
 
     const res = await request(app)
       .post('/authorize')
-      .set('Origin', 'https://mcp-nodered.danielshaprvt.work')
+      .set('Origin', 'https://mcp-nodered.example.com')
       .type('form')
       .send({
         _json: '1',
@@ -777,7 +777,7 @@ describe('CORS Origin Enforcement', () => {
     // Must have CORS header allowing our domain
     const allowOrigin = res.headers['access-control-allow-origin'];
     if (allowOrigin) {
-      expect(allowOrigin).toMatch(/mcp-nodered\.danielshaprvt\.work|claude\.ai|\*/);
+      expect(allowOrigin).toMatch(/mcp-nodered\.example\.com|claude\.ai|\*/);
     }
   });
 
