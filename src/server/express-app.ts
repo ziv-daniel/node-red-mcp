@@ -2,6 +2,10 @@
  * Express application setup for HTTP transport and SSE endpoints
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+import { toNodeHandler, toWebRequest } from '@modelcontextprotocol/node';
+import { createMcpHandler, isLegacyRequest } from '@modelcontextprotocol/server';
 import cors from 'cors';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import rateLimit from 'express-rate-limit';
@@ -127,6 +131,10 @@ export class ExpressApp {
   private sessionManager: SessionManager;
   private config: ExpressAppConfig;
   private monitoringInterval: ReturnType<typeof setInterval> | null = null;
+  private readonly modernMcpRequest = new AsyncLocalStorage<Request>();
+  private readonly modernMcp = toNodeHandler(
+    createMcpHandler(() => this.modernMcpServer(), { legacy: 'reject' })
+  );
 
   constructor(mcpServer: McpNodeRedServer, config: Partial<ExpressAppConfig> = {}) {
     this.mcpServer = mcpServer;
@@ -324,6 +332,29 @@ export class ExpressApp {
   }
 
   /**
+   * Answer a request in protocol 2026-07-28 or later through the MCP SDK.
+   * Returns false, leaving the response untouched, for an earlier protocol.
+   */
+  private async handledAsModernMcp(req: Request, res: Response): Promise<boolean> {
+    // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
+    if (req.body?.jsonrpc !== '2.0') return false;
+    if (await isLegacyRequest(await toWebRequest(req, req.body), req.body)) return false;
+    await this.modernMcpRequest.run(req, () => this.modernMcp(req, res, req.body));
+    return true;
+  }
+
+  /** A protocol server for the current request, with its login and audit log. */
+  private modernMcpServer() {
+    const req = this.modernMcpRequest.getStore();
+    if (!req) throw new Error('No request in progress');
+    return this.mcpServer.createServer({
+      callTool: (name, args) => this.auditedToolCall(req, name, args),
+      listResources: () => this.listResourcesFor(req),
+      readResource: uri => this.readResourceFor(req, uri),
+    });
+  }
+
+  /**
    * Setup Express middleware
    */
   private setupMiddleware(): void {
@@ -409,6 +440,9 @@ export class ExpressApp {
           'Accept',
           'Origin',
           'Mcp-Session-Id',
+          'Mcp-Protocol-Version',
+          'Mcp-Method',
+          'Mcp-Name',
         ],
       })
     );
@@ -548,6 +582,8 @@ export class ExpressApp {
               .json({ error: 'invalid_token', error_description: 'Token is invalid or expired' });
           }
         }
+
+        if (await this.handledAsModernMcp(req, res)) return;
 
         // Resolve or create session
 

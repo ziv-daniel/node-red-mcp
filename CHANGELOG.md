@@ -9,8 +9,16 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- MCP protocol `2026-07-28`, over HTTP (`/mcp`) and stdio. Clients on earlier
+  protocols keep working as before, with nothing to configure. On the new
+  protocol the server does not ask for a missing value during a call; the tool
+  answers with an error that names it, as it already does over HTTP.
+
 ### Changed
 
+- The MCP SDK is now version 2 (`@modelcontextprotocol/server`).
 - `GET /debug/claude-connection` needs the same sign-in as the MCP endpoints.
   `/health` stays open.
 
