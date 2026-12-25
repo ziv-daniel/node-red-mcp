@@ -9,6 +9,11 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Changed
+
+- `GET /debug/claude-connection` needs the same sign-in as the MCP endpoints.
+  `/health` stays open.
+
 ## [2.1.0] - 2026-12-24
 
 ### Security

@@ -1507,6 +1507,7 @@ export class ExpressApp {
     // Debugging endpoint for Claude connection testing
     this.app.get(
       '/debug/claude-connection',
+      this.requireAuth,
       asyncHandler(async (req: Request, res: Response) => {
         const debugInfo = {
           server: {
