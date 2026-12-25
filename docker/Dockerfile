@@ -34,7 +34,7 @@ WORKDIR /app
 RUN chown -R mcpserver:mcpserver /app
 
 # ============================================================================
-# Stage 2: Dependencies installation
+# Stage 2: Dependencies of the development image
 # ============================================================================
 FROM base AS dependencies
 
@@ -53,11 +53,22 @@ RUN node .yarn/releases/yarn-stable-temp.cjs install --immutable --network-timeo
 
 # ============================================================================
 # Stage 3: Build stage
+#
+# Runs on the platform of the build machine, also for an image of another
+# platform: Node.js crashes now and then under QEMU emulation. This works because
+# the production packages are JavaScript only. A production package with native
+# code would have to be installed for the target platform instead.
 # ============================================================================
-FROM dependencies AS builder
+FROM --platform=$BUILDPLATFORM node:${NODE_VERSION}-alpine${ALPINE_VERSION} AS builder
+
+WORKDIR /app
+
+COPY package.json yarn.lock .yarnrc.yml ./
+COPY .yarn/releases/ ./.yarn/releases/
+RUN node .yarn/releases/yarn-stable-temp.cjs install --immutable --network-timeout 300000
 
 # Copy source code
-COPY --chown=mcpserver:mcpserver . .
+COPY . .
 
 # Build the application
 RUN node .yarn/releases/yarn-stable-temp.cjs build:prod
@@ -129,8 +140,8 @@ ENV HEALTH_CHECK_TIMEOUT=5000
 # Switch to non-root user
 USER mcpserver
 
-# Copy production dependencies from dependencies stage
-COPY --from=dependencies --chown=mcpserver:mcpserver /app/node_modules ./node_modules
+# Copy production dependencies
+COPY --from=builder --chown=mcpserver:mcpserver /app/node_modules ./node_modules
 
 # Copy built application from builder stage
 COPY --from=builder --chown=mcpserver:mcpserver /app/dist ./dist
