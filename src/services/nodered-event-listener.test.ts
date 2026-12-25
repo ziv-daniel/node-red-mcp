@@ -97,7 +97,7 @@ describe('NodeRedEventListener', () => {
       const callCount = mockSSEHandler.broadcast.mock.calls.length;
       eventListener.startEventMonitoring();
       expect(mockSSEHandler.broadcast.mock.calls.length).toBe(callCount);
-      expect(console.log).toHaveBeenCalledWith('Node-RED event monitoring already started');
+      expect(console.error).toHaveBeenCalledWith('Node-RED event monitoring already started');
     });
   });
 
@@ -131,7 +131,7 @@ describe('NodeRedEventListener', () => {
     it('should log when stopping', () => {
       eventListener.startEventMonitoring();
       eventListener.stopEventMonitoring();
-      expect(console.log).toHaveBeenCalledWith('Stopping Node-RED event monitoring');
+      expect(console.error).toHaveBeenCalledWith('Stopping Node-RED event monitoring');
     });
   });
 

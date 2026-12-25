@@ -12,6 +12,7 @@ dotenv.config();
 console.log = originalConsoleLog; // Restore console.log
 import { ExpressApp } from './server/express-app.js';
 import { McpNodeRedServer } from './server/mcp-server.js';
+import { NodeRedEventListener } from './services/nodered-event-listener.js';
 import { describeErrorForLog } from './utils/safe-log.js';
 
 // Configuration from environment variables
@@ -33,6 +34,20 @@ async function main(): Promise<void> {
       serveStdio(() => mcpServer.createServer(), {
         onerror: error => console.error(`stdio error: ${describeErrorForLog(error)}`),
       });
+
+      // Over HTTP, the Express app listens to Node-RED.
+      const { events } = mcpServer;
+      if (events && !httpEnabled && transport === 'stdio') {
+        const listener = new NodeRedEventListener(
+          mcpServer.getSSEHandler(),
+          mcpServer.getNodeRedClient(),
+          undefined,
+          (topic, data) => events.handle(topic, data)
+        );
+        listener.startEventMonitoring();
+        // The open connection would keep the process alive after the client left.
+        process.stdin.once('close', () => listener.stopEventMonitoring());
+      }
     }
 
     if (httpEnabled || transport === 'http' || transport === 'both') {

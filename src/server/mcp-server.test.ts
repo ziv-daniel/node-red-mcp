@@ -7,7 +7,6 @@
  * Updated for MCP SDK 1.24.x compatibility
  */
 
-import { Server } from '@modelcontextprotocol/server';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 import {

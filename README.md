@@ -137,6 +137,23 @@ tab/subflow; a node with neither is treated as a global config node. Prefer
 | `get_settings`     | Get Node-RED runtime settings                   | —                                |
 | `get_runtime_info` | Get Node-RED version and system info            | —                                |
 
+### Events
+
+Set `MCP_EVENTS=true` and a client can be told when something happens in
+Node-RED, instead of asking again and again. Off by default.
+
+| Event             | When                                                                                                        | Arguments |
+| ----------------- | ----------------------------------------------------------------------------------------------------------- | --------- |
+| `flow.error`      | A node reported an error that no Catch node handled. A failing node is reported once a minute, with a count | `flowId?` |
+| `deploy.finished` | Flows were deployed, by anyone. Says whether the flows run and which node types are missing                 | —         |
+
+The client must support the
+[MCP Events extension](https://github.com/modelcontextprotocol/ext-events),
+which is in beta, on protocol `2026-07-28`. Events work over stdio, and over
+HTTP with an API key, Basic or JWT. They come from the server's own Node-RED
+login, so callers who signed in through OAuth do not get them. Events from
+before a restart of this server are lost.
+
 ## 🔒 Read-Only Mode
 
 Set `MCP_READ_ONLY=true` to structurally prevent any mutation of your Node-RED
@@ -369,6 +386,7 @@ credential pair sent independently of the Bearer exchange.
 | `MCP_USERNAME`                    | No       | —                         | MCP server auth username                                                                                                                                                                                                                |
 | `MCP_PASSWORD`                    | No       | —                         | MCP server auth password                                                                                                                                                                                                                |
 | `MCP_READ_ONLY`                   | No       | `false`                   | Set `true` to hide write tools and reject write calls — see [Read-Only Mode](#-read-only-mode)                                                                                                                                          |
+| `MCP_EVENTS`                      | No       | `false`                   | Set `true` to let clients subscribe to Node-RED events — see [Events](#events)                                                                                                                                                          |
 | `HOST`                            | No       | `0.0.0.0`                 | Bind address                                                                                                                                                                                                                            |
 | `PORT`                            | No       | `3000`                    | Listen port                                                                                                                                                                                                                             |
 | `LOG_LEVEL`                       | No       | `info`                    | `debug`, `info`, `warn`, `error`                                                                                                                                                                                                        |

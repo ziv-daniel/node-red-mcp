@@ -23,6 +23,7 @@ export interface NodeRedWsConfig {
   baseURL: string;
   maxReconnectDelay?: number;
   onEvent?: () => void;
+  onMessage?: (topic: string, data: unknown) => void;
 }
 
 // Node-RED's own /comms wire format: the auth handshake reply is a flat
@@ -46,6 +47,7 @@ export class NodeRedWsClient {
   private connected = false;
   private stopped = false;
   private onEvent?: () => void;
+  private onMessage?: (topic: string, data: unknown) => void;
   // Set when Node-RED's in-band /comms handshake rejects our token, cleared
   // on a successful handshake — forces a fresh token on the next reconnect
   // instead of retrying with the same one forever.
@@ -56,6 +58,7 @@ export class NodeRedWsClient {
     this.baseURL = config.baseURL;
     this.maxReconnectDelay = config.maxReconnectDelay ?? 30000;
     if (config.onEvent !== undefined) this.onEvent = config.onEvent;
+    if (config.onMessage !== undefined) this.onMessage = config.onMessage;
   }
 
   connect(): void {
@@ -101,12 +104,14 @@ export class NodeRedWsClient {
     this.ws.on('open', () => {
       this.connected = true;
       this.reconnectDelay = 1000;
-      console.log(`NodeRedWsClient: connected to ${wsUrl}`);
+      console.error(`NodeRedWsClient: connected to ${wsUrl}`);
       // Node-RED's /comms auth is entirely in-band: the connection headers
       // above do nothing for Node-RED's own adminAuth. Per Node-RED's docs,
       // the client must send { auth: "<token>" } as its first message.
       if (token) {
         this.ws!.send(JSON.stringify({ auth: token }));
+      } else {
+        this.requestCurrentState();
       }
     });
 
@@ -128,7 +133,7 @@ export class NodeRedWsClient {
     this.ws.on('close', () => {
       this.connected = false;
       if (!this.stopped) {
-        console.log('NodeRedWsClient: disconnected, scheduling reconnect');
+        console.error('NodeRedWsClient: disconnected, scheduling reconnect');
         this._scheduleReconnect();
       }
     });
@@ -137,6 +142,13 @@ export class NodeRedWsClient {
       // 'close' fires after 'error', which will trigger reconnect
       console.error('NodeRedWsClient: error —', err.message);
     });
+  }
+
+  /** Ask whether the flows run now, to catch up on changes since the last connection. */
+  private requestCurrentState(): void {
+    if (this.onMessage) {
+      this.ws?.send(JSON.stringify({ subscribe: 'notification/runtime-state' }));
+    }
   }
 
   private _scheduleReconnect(): void {
@@ -157,7 +169,8 @@ export class NodeRedWsClient {
       // reconnect forces a token refresh — it grants no access itself.
       if (msg.auth === 'ok') {
         this.authFailedLastAttempt = false;
-        console.log('NodeRedWsClient: auth ok');
+        console.error('NodeRedWsClient: auth ok');
+        this.requestCurrentState();
       } else {
         this.authFailedLastAttempt = true;
         console.error('NodeRedWsClient: auth failed');
@@ -167,6 +180,7 @@ export class NodeRedWsClient {
 
     if (typeof msg.topic !== 'string') return;
     const { topic, data } = msg;
+    this.onMessage?.(topic, data);
     const timestamp = new Date().toISOString();
 
     if (topic.startsWith('status/')) {

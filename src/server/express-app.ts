@@ -139,7 +139,12 @@ export class ExpressApp {
   constructor(mcpServer: McpNodeRedServer, config: Partial<ExpressAppConfig> = {}) {
     this.mcpServer = mcpServer;
     this.sseHandler = mcpServer.getSSEHandler();
-    this.eventListener = new NodeRedEventListener(this.sseHandler, mcpServer.getNodeRedClient());
+    this.eventListener = new NodeRedEventListener(
+      this.sseHandler,
+      mcpServer.getNodeRedClient(),
+      undefined,
+      mcpServer.events && ((topic, data) => mcpServer.events?.handle(topic, data))
+    );
     this.oauthServer = new OAuthServer();
     this.sessionManager = new SessionManager();
 
@@ -347,11 +352,17 @@ export class ExpressApp {
   private modernMcpServer() {
     const req = this.modernMcpRequest.getStore();
     if (!req) throw new Error('No request in progress');
-    return this.mcpServer.createServer({
-      callTool: (name, args) => this.auditedToolCall(req, name, args),
-      listResources: () => this.listResourcesFor(req),
-      readResource: uri => this.readResourceFor(req, uri),
-    });
+    // An OAuth caller has a Node-RED login of their own, which may see less than
+    // the server's login that events come from.
+    const usesServerLogin = this.auditIdentity(req).auth_method !== 'oauth';
+    return this.mcpServer.createServer(
+      {
+        callTool: (name, args) => this.auditedToolCall(req, name, args),
+        listResources: () => this.listResourcesFor(req),
+        readResource: uri => this.readResourceFor(req, uri),
+      },
+      usesServerLogin
+    );
   }
 
   /**
