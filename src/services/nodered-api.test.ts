@@ -500,10 +500,7 @@ describe('NodeRedAPIClient', () => {
         });
 
         await expect(
-          client.deployModifiedNodes(
-            [{ id: 'brand-new-tab', type: 'tab', label: 'Nope' } as any],
-            'rev-1'
-          )
+          client.deployModifiedNodes([{ id: 'brand-new-tab', type: 'tab', label: 'Nope' }], 'rev-1')
         ).rejects.toThrow(/Refusing to deploy type 'tab'/);
         expect(mockAxiosInstance.post).not.toHaveBeenCalled();
       });

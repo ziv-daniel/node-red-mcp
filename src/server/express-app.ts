@@ -8,7 +8,7 @@ import { toNodeHandler, toWebRequest } from '@modelcontextprotocol/node';
 import { createMcpHandler, isLegacyRequest } from '@modelcontextprotocol/server';
 import cors from 'cors';
 import express, { type Request, type Response, type NextFunction } from 'express';
-import rateLimit from 'express-rate-limit';
+import { rateLimit } from 'express-rate-limit';
 import helmet from 'helmet';
 
 import { NodeRedEventListener } from '../services/nodered-event-listener.js';
